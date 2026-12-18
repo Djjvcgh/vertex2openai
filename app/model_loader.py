@@ -1,6 +1,7 @@
 import httpx
 import asyncio
 import json
+from pathlib import Path
 from typing import List, Dict, Optional, Any
 
 # Assuming config.py is in the same directory level for Docker execution
@@ -8,13 +9,34 @@ import config as app_config
 
 _model_cache: Optional[Dict[str, List[str]]] = None
 _cache_lock = asyncio.Lock()
+_LOCAL_MODELS_PATH = Path(__file__).resolve().parent.parent / "vertexModels.json"
+
+def _parse_models_payload(data: Any) -> Optional[Dict[str, List[str]]]:
+    if isinstance(data, dict) and \
+       "vertex_models" in data and isinstance(data["vertex_models"], list) and \
+       "vertex_express_models" in data and isinstance(data["vertex_express_models"], list):
+        return {
+            "vertex_models": data["vertex_models"],
+            "vertex_express_models": data["vertex_express_models"],
+        }
+    return None
 
 async def fetch_and_parse_models_config() -> Optional[Dict[str, List[str]]]:
     """
-    Fetches the model configuration JSON from the URL specified in app_config.
-    Parses it and returns a dictionary with 'vertex_models' and 'vertex_express_models'.
-    Returns None if fetching or parsing fails.
+    Loads the model configuration JSON from local vertexModels.json first,
+    falling back to the remote URL specified in app_config.
     """
+    if _LOCAL_MODELS_PATH.is_file():
+        try:
+            data = json.loads(_LOCAL_MODELS_PATH.read_text(encoding="utf-8"))
+            parsed = _parse_models_payload(data)
+            if parsed is not None:
+                print(f"Loaded model configuration from local file: {_LOCAL_MODELS_PATH}")
+                return parsed
+            print(f"WARNING: Local {_LOCAL_MODELS_PATH} has invalid structure, falling back to remote URL.")
+        except Exception as e:
+            print(f"WARNING: Failed to read local {_LOCAL_MODELS_PATH}: {e}. Falling back to remote URL.")
+
     if not app_config.MODELS_CONFIG_URL:
         print("ERROR: MODELS_CONFIG_URL is not set in the environment/config.")
         return None
@@ -25,21 +47,12 @@ async def fetch_and_parse_models_config() -> Optional[Dict[str, List[str]]]:
             response = await client.get(app_config.MODELS_CONFIG_URL)
             response.raise_for_status() # Raise an exception for HTTP errors (4xx or 5xx)
             data = response.json()
-            
-            # Basic validation of the fetched data structure
-            if isinstance(data, dict) and \
-               "vertex_models" in data and isinstance(data["vertex_models"], list) and \
-               "vertex_express_models" in data and isinstance(data["vertex_express_models"], list):
+            parsed = _parse_models_payload(data)
+            if parsed is not None:
                 print("Successfully fetched and parsed model configuration.")
-                
-                # Add [EXPRESS] prefix to express models
-                return {
-                    "vertex_models": data["vertex_models"],
-                    "vertex_express_models": data["vertex_express_models"]
-                }
-            else:
-                print(f"ERROR: Fetched model configuration has an invalid structure: {data}")
-                return None
+                return parsed
+            print(f"ERROR: Fetched model configuration has an invalid structure: {data}")
+            return None
     except httpx.RequestError as e:
         print(f"ERROR: HTTP request failed while fetching model configuration: {e}")
         return None

@@ -436,13 +436,20 @@ async def execute_gemini_call(
             )
         else: # True Streaming
             response_id_for_stream = f"chatcmpl-realstream-{int(time.time())}"
+            stream_gen_obj = await current_client.aio.models.generate_content_stream(
+                model=model_to_call, 
+                contents=actual_prompt_for_call,
+                config=gen_config_dict # Pass the dictionary directly
+            )
+            try:
+                first_chunk = await stream_gen_obj.__anext__()
+            except StopAsyncIteration:
+                first_chunk = None
+
             async def _gemini_real_stream_generator_inner():
                 try:
-                    stream_gen_obj = await current_client.aio.models.generate_content_stream(
-                        model=model_to_call, 
-                        contents=actual_prompt_for_call,
-                        config=gen_config_dict # Pass the dictionary directly
-                    )
+                    if first_chunk is not None:
+                        yield convert_chunk_to_openai(first_chunk, request_obj.model, response_id_for_stream, 0)
                     async for chunk_item_call in stream_gen_obj:
                         yield convert_chunk_to_openai(chunk_item_call, request_obj.model, response_id_for_stream, 0)
                     yield "data: [DONE]\n\n"

@@ -145,3 +145,7 @@ pids/
 # Project-specific planning files
 refactoring_plan.md
 multiple_credentials_implementation.md
+
+# Local runtime secrets & Windows batch shortcuts
+config.env
+*.bat
