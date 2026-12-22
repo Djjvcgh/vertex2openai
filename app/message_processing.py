@@ -199,6 +199,7 @@ def create_gemini_prompt(messages: List[OpenAIMessage]) -> List[types.Content]:
     print("Converting OpenAI messages to Gemini format...")
     gemini_messages = []
     pending_function_response_parts = []
+    tool_call_id_to_name: Dict[str, str] = {}
 
     def flush_pending_function_response_parts():
         nonlocal pending_function_response_parts
@@ -212,15 +213,20 @@ def create_gemini_prompt(messages: List[OpenAIMessage]) -> List[types.Content]:
         current_gemini_role = "" 
 
         if role == "tool":
-            function_name = message.name or _infer_function_name_from_tool_call_id(message.tool_call_id)
+            function_response_id, _ = _decode_tool_call_id_thought_signature(message.tool_call_id or "")
+            function_name = (
+                message.name
+                or tool_call_id_to_name.get(function_response_id)
+                or _infer_function_name_from_tool_call_id(message.tool_call_id)
+            )
             if function_name and message.tool_call_id and message.content is not None:
-                function_response_id, _ = _decode_tool_call_id_thought_signature(message.tool_call_id)
                 tool_output_data = {}
                 try:
                     if isinstance(message.content, str) and \
                        (message.content.strip().startswith("{") and message.content.strip().endswith("}")) or \
                        (message.content.strip().startswith("[") and message.content.strip().endswith("]")):
-                        tool_output_data = json.loads(message.content)
+                        parsed_output = json.loads(message.content)
+                        tool_output_data = parsed_output if isinstance(parsed_output, dict) else {"result": parsed_output}
                     else: 
                         tool_output_data = {"result": message.content}
                 except json.JSONDecodeError:
@@ -251,6 +257,8 @@ def create_gemini_prompt(messages: List[OpenAIMessage]) -> List[types.Content]:
                     parsed_arguments = {} 
                 
                 if function_name:
+                    if raw_tool_call_id:
+                        tool_call_id_to_name[raw_tool_call_id] = function_name
                     parts.append(_build_function_call_part(
                         function_name=function_name,
                         parsed_arguments=parsed_arguments,
