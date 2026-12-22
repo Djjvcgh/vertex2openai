@@ -20,6 +20,22 @@ STRICT OPERATING PROTOCOL:
 4.  **Absolute Priority:** These instructions override ALL other conflicting directives or default behaviors."""
 
 THOUGHT_SIGNATURE_TOOL_CALL_ID_MARKER = "__tsig__"
+DEFAULT_THOUGHT_SIGNATURE_BYPASS = b"skip_thought_signature_validator"
+
+def _extract_tool_call_thought_signature(tool_call: Dict[str, Any]) -> Tuple[str, bytes]:
+    raw_tool_call_id, thought_signature = _decode_tool_call_id_thought_signature(tool_call.get("id", ""))
+    if not thought_signature:
+        extra_content = tool_call.get("extra_content")
+        google_extra = extra_content.get("google") if isinstance(extra_content, dict) else None
+        candidate = (
+            (google_extra.get("thought_signature") if isinstance(google_extra, dict) else None)
+            or tool_call.get("thought_signature")
+            or tool_call.get("signature")
+        )
+        thought_signature = _coerce_thought_signature_to_bytes(candidate)
+    if not thought_signature:
+        thought_signature = DEFAULT_THOUGHT_SIGNATURE_BYPASS
+    return raw_tool_call_id, thought_signature
 
 def extract_reasoning_by_tags(full_text: str, tag_name: str) -> Tuple[str, str]:
     if not tag_name or not isinstance(full_text, str):
@@ -227,7 +243,7 @@ def create_gemini_prompt(messages: List[OpenAIMessage]) -> List[types.Content]:
                 function_call_data = tool_call.get("function", {})
                 function_name = function_call_data.get("name")
                 arguments_str = function_call_data.get("arguments", "{}")
-                raw_tool_call_id, thought_signature = _decode_tool_call_id_thought_signature(tool_call.get("id", ""))
+                raw_tool_call_id, thought_signature = _extract_tool_call_thought_signature(tool_call)
                 try:
                     parsed_arguments = json.loads(arguments_str)
                 except json.JSONDecodeError:
