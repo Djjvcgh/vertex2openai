@@ -44,18 +44,29 @@ _REASONING_EFFORT_TO_LEVEL = {
     "high": "HIGH",
 }
 
-_RETRYABLE_MARKERS = (
+_TRANSIENT_MARKERS = (
     "429",
     "RESOURCE_EXHAUSTED",
-    "401",
-    "UNAUTHENTICATED",
-    "403",
-    "PERMISSION_DENIED",
     "503",
     "UNAVAILABLE",
     "504",
     "DEADLINE_EXCEEDED",
 )
+
+_RETRYABLE_MARKERS = _TRANSIENT_MARKERS + (
+    "401",
+    "UNAUTHENTICATED",
+    "403",
+    "PERMISSION_DENIED",
+)
+
+
+def _is_transient_express_error(exc: Exception) -> bool:
+    """Return True for rate-limit / temporary upstream errors worth retrying after backoff."""
+    msg = str(exc)
+    if "400" in msg and "INVALID_ARGUMENT" in msg:
+        return False
+    return any(marker in msg for marker in _TRANSIENT_MARKERS)
 
 
 def _is_retryable_express_error(exc: Exception) -> bool:
@@ -64,6 +75,18 @@ def _is_retryable_express_error(exc: Exception) -> bool:
     if "400" in msg and "INVALID_ARGUMENT" in msg:
         return False
     return any(marker in msg for marker in _RETRYABLE_MARKERS)
+
+
+async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -> bool:
+    """Sleep in short slices and return True if the client disconnected early."""
+    remaining = max(0.0, seconds)
+    while remaining > 0:
+        if await fastapi_request.is_disconnected():
+            return True
+        step = min(0.5, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+    return await fastapi_request.is_disconnected()
 
 
 def _get_ordered_express_keys(express_key_manager: Any) -> List[Tuple[int, str]]:
@@ -302,27 +325,58 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                 return JSONResponse(status_code=401, content=create_openai_error_response(401, error_msg, "authentication_error"))
 
             total_keys = len(ordered_keys)
+            max_rounds = app_config.RETRY_429_ROUNDS
             last_error: Optional[Exception] = None
-            for attempt, (original_idx, key_val) in enumerate(ordered_keys):
-                try:
-                    client_to_use = await _build_express_client(key_val, base_model_name, request.model, attempt, total_keys, original_idx)
-                    return await _invoke_gemini_request(
-                        client_to_use=client_to_use,
-                        base_model_name=base_model_name,
-                        gen_config_dict=gen_config_dict,
-                        request=request,
-                        is_auto_model=is_auto_model,
-                        is_grounded_search=is_grounded_search,
-                        is_encrypted_model=is_encrypted_model,
-                        is_encrypted_full_model=is_encrypted_full_model,
-                    )
-                except Exception as e:
-                    last_error = e
-                    print(f"WARNING: Attempt {attempt + 1}/{total_keys} failed for Express key index {original_idx}: {e}")
-                    if not _is_retryable_express_error(e) or attempt + 1 >= total_keys:
-                        break
-                    print("INFO: Failing over to next Express API key...")
+            disconnected = False
 
+            for round_idx in range(max_rounds):
+                round_saw_transient = False
+                for attempt, (original_idx, key_val) in enumerate(ordered_keys):
+                    if await fastapi_request.is_disconnected():
+                        disconnected = True
+                        break
+                    try:
+                        client_to_use = await _build_express_client(key_val, base_model_name, request.model, attempt, total_keys, original_idx)
+                        return await _invoke_gemini_request(
+                            client_to_use=client_to_use,
+                            base_model_name=base_model_name,
+                            gen_config_dict=gen_config_dict,
+                            request=request,
+                            is_auto_model=is_auto_model,
+                            is_grounded_search=is_grounded_search,
+                            is_encrypted_model=is_encrypted_model,
+                            is_encrypted_full_model=is_encrypted_full_model,
+                        )
+                    except Exception as e:
+                        last_error = e
+                        is_transient = _is_transient_express_error(e)
+                        if is_transient:
+                            round_saw_transient = True
+                        print(f"WARNING: Round {round_idx + 1}/{max_rounds} Attempt {attempt + 1}/{total_keys} failed for Express key index {original_idx}: {e}")
+                        if not _is_retryable_express_error(e):
+                            disconnected = False
+                            round_saw_transient = False
+                            break
+                        if attempt + 1 < total_keys:
+                            print("INFO: Failing over to next Express API key...")
+
+                if disconnected or not round_saw_transient or round_idx + 1 >= max_rounds:
+                    break
+
+                delay = min(
+                    app_config.RETRY_429_DELAY_SECONDS * (1.5 ** round_idx),
+                    app_config.RETRY_429_MAX_DELAY_SECONDS,
+                )
+                print(f"INFO: All Express key(s) hit transient limit on round {round_idx + 1}/{max_rounds}. Retrying in {delay:.1f}s...")
+                if await _sleep_unless_disconnected(fastapi_request, delay):
+                    print("INFO: Client disconnected during retry backoff; stopping Express retries.")
+                    disconnected = True
+                    break
+
+            if disconnected:
+                return JSONResponse(status_code=499, content=create_openai_error_response(499, "Client disconnected during auto-retry.", "client_closed_request"))
+            if last_error and _is_transient_express_error(last_error) and ("429" in str(last_error) or "RESOURCE_EXHAUSTED" in str(last_error)):
+                return JSONResponse(status_code=429, content=create_openai_error_response(429, str(last_error), "rate_limit_error"))
             raise last_error if last_error else RuntimeError("All Express API keys failed.")
 
         print(f"INFO: Model '{request.model}' is an SA credential request for Gemini. Attempting SA credentials.")

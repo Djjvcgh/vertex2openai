@@ -43,3 +43,8 @@ SAFETY_SCORE = os.environ.get("SAFETY_SCORE", "false").lower() == "true"
 # Proxy settings
 PROXY_URL = os.environ.get("PROXY_URL")
 SSL_CERT_FILE = os.environ.get("SSL_CERT_FILE")
+
+# Express 429 / transient error auto-retry settings
+RETRY_429_ROUNDS = max(1, int(os.environ.get("RETRY_429_ROUNDS", "6")))
+RETRY_429_DELAY_SECONDS = max(0.5, float(os.environ.get("RETRY_429_DELAY", "3.0")))
+RETRY_429_MAX_DELAY_SECONDS = max(RETRY_429_DELAY_SECONDS, float(os.environ.get("RETRY_429_MAX_DELAY", "15.0")))
