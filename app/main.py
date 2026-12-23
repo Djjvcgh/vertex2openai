@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI, Depends # Depends might be used by root endpoint
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -36,6 +38,10 @@ app.include_router(metrics.router)
 
 @app.on_event("startup")
 async def startup_event():
+    host = os.getenv("HOST") or "127.0.0.1"
+    port = os.getenv("PORT") or "8050"
+    print(f"中转监控面板: http://{host}:{port}/dashboard", flush=True)
+
     # Check SA credentials availability
     sa_credentials_available = await init_vertex_ai(credential_manager)
     sa_count = credential_manager.get_total_credentials() if sa_credentials_available else 0

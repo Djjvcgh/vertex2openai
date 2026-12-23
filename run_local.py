@@ -32,7 +32,6 @@ def main() -> None:
     print(f"已加载 Express Key 数量: {key_count}")
     print(f"代理地址: {os.environ.get('HTTPS_PROXY', '未设置')}")
     print(f"酒馆请填写 Base URL: http://{host}:{port}/v1")
-    print(f"中转监控面板: http://{host}:{port}/dashboard")
     print(f"酒馆请填写 API Key : {os.environ.get('API_KEY', '')}")
     print("=" * 45)
 

@@ -70,6 +70,15 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         payload = dict(model="[EXPRESS] " + model, messages=[dict(role="user", content="private-message")], stream=True)
         return await self.http.post("/v1/chat/completions", json={**payload, **options}, headers=self.headers)
 
+    async def test_dashboard_is_served_without_exposing_stats(self):
+        page = await self.http.get("/dashboard")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("text/html", page.headers["content-type"])
+        self.assertIn("查看请求统计", page.text)
+        self.assertNotIn("test-secret", page.text)
+        self.assertEqual((await self.http.get("/v1/stats")).status_code, 401)
+        self.assertEqual((await self.http.get("/v1/stats", headers=self.headers)).status_code, 200)
+
     async def test_retry_counted_once_and_no_secrets(self):
         client = client_for(event({"text": "private-output"}, "STOP", 24))
         self.build.side_effect = [limited(), client]

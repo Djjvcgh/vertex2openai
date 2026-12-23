@@ -115,7 +115,8 @@ async def init_vertex_ai(credential_manager_instance: CredentialManager) -> bool
                  print("ERROR: No credentials available after attempting to load from all sources.")
                  return False # No credentials reported by manager and get_random_credentials gave none.
         else:
-            print("ERROR: Credential Manager reports no available credentials after processing all sources.")
+            if not app_config.VERTEX_EXPRESS_API_KEY_VAL:
+                print("ERROR: Credential Manager reports no available credentials after processing all sources.")
             return False
 
     except Exception as e:
