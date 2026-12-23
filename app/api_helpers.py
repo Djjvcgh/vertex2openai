@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 
 from models import OpenAIRequest, OpenAIMessage
 from message_processing import (
+    ContentToolStream,
     convert_to_openai_format,
     convert_chunk_to_openai,
     extract_reasoning_by_tags,
@@ -185,6 +186,8 @@ def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
                 mode = "NONE"
             elif choice == "auto":
                 mode = "AUTO"
+            elif choice == "required":
+                mode = "ANY"
         elif isinstance(choice, dict) and choice.get("type") == "function":
             func_name = choice.get("function", {}).get("name")
             if func_name:
@@ -413,6 +416,28 @@ async def openai_fake_stream_generator(
         if is_auto_attempt: raise
 
 
+def _streaming_text_tool_name(request: OpenAIRequest, model: str) -> Optional[str]:
+    # The Tavern v8 reader consumes a single named call with one string field.
+    # Other tools may have nested arguments or need a final thought signature.
+    if not model.startswith(("gemini-3", "gemini-4")) or "lite" in model or "image" in model:
+        return None
+    if "stream_function_call_arguments" not in types.FunctionCallingConfig.model_fields:
+        return None
+    choice = request.tool_choice
+    if not isinstance(choice, dict) or choice.get("type") != "function":
+        return None
+    name = choice.get("function", {}).get("name")
+    if name not in ("corridor_submit_story", "output_everything_here"):
+        return None
+    for tool in request.tools or []:
+        func = tool.get("function") or {}
+        if tool.get("type") == "function" and func.get("name") == name:
+            props = (func.get("parameters") or {}).get("properties") or {}
+            if list(props) == ["content"] and props["content"].get("type") == "string":
+                return name
+    return None
+
+
 async def execute_gemini_call(
     current_client: Any, 
     model_to_call: str,  
@@ -436,22 +461,43 @@ async def execute_gemini_call(
             )
         else: # True Streaming
             response_id_for_stream = f"chatcmpl-realstream-{int(time.time())}"
-            stream_gen_obj = await current_client.aio.models.generate_content_stream(
-                model=model_to_call, 
-                contents=actual_prompt_for_call,
-                config=gen_config_dict # Pass the dictionary directly
-            )
+            name = _streaming_text_tool_name(request_obj, model_to_call)
+            text_tool = ContentToolStream(name) if name else None
+            stream_config = gen_config_dict
+            if text_tool:
+                calling = gen_config_dict["tool_config"]["function_calling_config"]
+                stream_config = {**gen_config_dict, "tool_config": {
+                    "function_calling_config": {**calling, "stream_function_call_arguments": True}
+                }}
+
+            async def open_stream(config):
+                stream = await current_client.aio.models.generate_content_stream(
+                    model=model_to_call, contents=actual_prompt_for_call, config=config
+                )
+                return stream, await anext(stream, None)
+
             try:
-                first_chunk = await stream_gen_obj.__anext__()
-            except StopAsyncIteration:
-                first_chunk = None
+                stream_gen_obj, first_chunk = await open_stream(stream_config)
+            except Exception as exc:
+                # Only retry an explicit rejection of the preview option before any output.
+                message = str(exc).lower().replace("_", "").replace(" ", "")
+                if not text_tool or "400" not in message or "streamfunctioncallarguments" not in message:
+                    raise
+                print("INFO: Vertex rejected streaming tool arguments, requesting complete arguments.")
+                stream_gen_obj, first_chunk = await open_stream(gen_config_dict)
 
             async def _gemini_real_stream_generator_inner():
                 try:
-                    if first_chunk is not None:
-                        yield convert_chunk_to_openai(first_chunk, request_obj.model, response_id_for_stream, 0)
-                    async for chunk_item_call in stream_gen_obj:
-                        yield convert_chunk_to_openai(chunk_item_call, request_obj.model, response_id_for_stream, 0)
+                    if first_chunk is None:
+                        raise ValueError("Gemini returned an empty stream")
+                    chunk = first_chunk
+                    while chunk is not None:
+                        yield convert_chunk_to_openai(chunk, request_obj.model, response_id_for_stream, text_tool=text_tool)
+                        if text_tool and text_tool.finished:
+                            break
+                        chunk = await anext(stream_gen_obj, None)
+                    if text_tool and not text_tool.finished:
+                        raise ValueError(f"Gemini stream ended before finish_reason for {name}")
                     yield "data: [DONE]\n\n"
                 except Exception as e_stream_call:
                     err_msg_detail_stream = f"Streaming Error (Gemini API, model string: '{model_to_call}'): {type(e_stream_call).__name__} - {str(e_stream_call)}"
@@ -459,10 +505,12 @@ async def execute_gemini_call(
                     s_err = str(e_stream_call); s_err = s_err[:1024]+"..." if len(s_err)>1024 else s_err
                     err_resp = create_openai_error_response(500,s_err,"server_error")
                     j_err = json.dumps(err_resp)
-                    if not is_auto_attempt: 
-                        yield f"data: {j_err}\n\n"
-                        yield "data: [DONE]\n\n"
-                    raise e_stream_call
+                    # The HTTP response has already begun. End the SSE stream cleanly.
+                    yield f"data: {j_err}\n\n"
+                    yield "data: [DONE]\n\n"
+                finally:
+                    if hasattr(stream_gen_obj, "aclose"):
+                        await stream_gen_obj.aclose()
             return StreamingResponse(_gemini_real_stream_generator_inner(), media_type="text/event-stream")
     else: # Non-streaming
         response_obj_call = await current_client.aio.models.generate_content(

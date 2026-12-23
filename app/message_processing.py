@@ -757,10 +757,69 @@ def convert_to_openai_format(gemini_response: Any, model: str) -> Dict[str, Any]
     return process_gemini_response_to_openai_dict(gemini_response, model)
 
 
-def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candidate_index: int = 0) -> str:
+class ContentToolStream:
+    """Translate a single text-output tool's Vertex partialArgs into OpenAI JSON fragments."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.started = False
+        self.closed = False
+        self.fragments = []
+        self.finished = False
+
+    def feed(self, part, response_id: str) -> Dict[str, Any]:
+        fc = part.function_call
+        if self.closed:
+            raise ValueError(f"Gemini returned multiple calls to {self.name}, expected one")
+        if fc.name and fc.name != self.name:
+            raise ValueError(f"Gemini returned an unexpected tool instead of {self.name}")
+
+        delta = {"index": 0, "function": {}}
+        arguments = ""
+        if not self.started:
+            call_id = fc.id or f"call_{response_id}_0_{self.name}_{time.time_ns()}"
+            delta["id"] = _encode_tool_call_id_with_thought_signature(call_id, part.thought_signature)
+            delta["type"] = "function"
+            delta["function"]["name"] = self.name
+            arguments = '{"content":"'
+            self.started = True
+
+        # Vertex can send name-only, value-only, field-end and empty call-end parts.
+        for field in fc.partial_args or []:
+            if field.json_path != "$.content":
+                raise ValueError("Unexpected field in Gemini text tool response")
+            if field.string_value is not None:
+                self.fragments.append(field.string_value)
+                arguments += json.dumps(field.string_value, ensure_ascii=False)[1:-1]
+            elif field.will_continue or not self.fragments:
+                raise ValueError("Missing string in Gemini text tool response")
+
+        # Some responses contain a complete argument snapshot instead of deltas.
+        if fc.args:
+            value = fc.args.get("content")
+            previous = "".join(self.fragments)
+            if not isinstance(value, str) or not value.startswith(previous):
+                raise ValueError("Invalid or conflicting Gemini text tool arguments")
+            arguments += json.dumps(value[len(previous):], ensure_ascii=False)[1:-1]
+            self.fragments = [value]
+        if not fc.will_continue:
+            if not any(self.fragments):
+                raise ValueError(f"Gemini returned empty content for {self.name}")
+            arguments += '"}'
+            self.closed = True
+        delta["function"]["arguments"] = arguments
+        return delta
+
+
+def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candidate_index: int = 0,
+                            text_tool: ContentToolStream = None) -> str:
     is_encrypt_full = model_name.endswith("-encrypt-full")
     delta_payload = {}
     openai_finish_reason = None
+
+    block_reason = getattr(getattr(chunk, "prompt_feedback", None), "block_reason", None)
+    if block_reason:
+        raise ValueError(f"Gemini blocked the prompt: {block_reason}")
 
     if hasattr(chunk, 'candidates') and chunk.candidates:
         candidate = chunk.candidates[0] # Process first candidate for streaming
@@ -771,15 +830,20 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
 
             if raw_gemini_finish_reason_str == "STOP": openai_finish_reason = "stop"
             elif raw_gemini_finish_reason_str == "MAX_TOKENS": openai_finish_reason = "length"
-            elif raw_gemini_finish_reason_str == "SAFETY": openai_finish_reason = "content_filter"
+            elif raw_gemini_finish_reason_str in {"SAFETY", "BLOCKLIST", "SPII", "RECITATION", "PROHIBITED_CONTENT", "IMAGE_SAFETY"}: openai_finish_reason = "content_filter"
             elif raw_gemini_finish_reason_str in ["TOOL_CODE", "FUNCTION_CALL"]: openai_finish_reason = "tool_calls"
-            # Not setting a default here; None means intermediate chunk unless reason is terminal.
+            elif raw_gemini_finish_reason_str != "FINISH_REASON_UNSPECIFIED":
+                raise ValueError(f"Gemini stopped generation: {raw_gemini_finish_reason_str}")
 
         function_call_detected_in_chunk = False
         if hasattr(candidate, 'content') and hasattr(candidate.content, 'parts') and candidate.content.parts:
             for part in candidate.content.parts:
                 if hasattr(part, 'function_call') and part.function_call is not None: # Kilo Code: Added 'is not None' check
                     fc = part.function_call
+                    if text_tool is not None:
+                        delta_payload.setdefault("tool_calls", []).append(text_tool.feed(part, response_id))
+                        function_call_detected_in_chunk = True
+                        continue
                     raw_tool_call_id = getattr(fc, 'id', None) or f"call_{response_id}_{candidate_index}_{fc.name.replace(' ', '_')}_{int(time.time()*10000 + random.randint(0,9999))}"
                     tool_call_id = _encode_tool_call_id_with_thought_signature(raw_tool_call_id, getattr(part, 'thought_signature', None))
                     
@@ -823,6 +887,13 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
                 # If no other content and not a terminal chunk, send empty content string
                 delta_payload['content'] = ""
     
+    if text_tool is not None and openai_finish_reason:
+        if openai_finish_reason in ("stop", "tool_calls"):
+            if not text_tool.closed:
+                raise ValueError(f"Gemini stopped without completing {text_tool.name}")
+            openai_finish_reason = "tool_calls"
+        text_tool.finished = True
+
     if not delta_payload and openai_finish_reason is None:
         # This case ensures that even if a chunk is completely empty (e.g. keep-alive or error scenario not caught above)
         # and it's not a terminal chunk, we still send a delta with empty content.
