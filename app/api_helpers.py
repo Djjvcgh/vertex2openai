@@ -20,6 +20,7 @@ from message_processing import (
 )
 import config as app_config
 from config import VERTEX_REASONING_TAG
+from metrics import gemini_usage, openai_usage
 
 class StreamingReasoningProcessor:
     def __init__(self, tag_name: str = VERTEX_REASONING_TAG):
@@ -314,6 +315,7 @@ async def gemini_fake_stream_generator(
     
     try:
         raw_gemini_response = await api_call_task 
+        gemini_usage(raw_gemini_response)
         openai_response_dict = convert_to_openai_format(raw_gemini_response, request_obj.model)
         
         if hasattr(raw_gemini_response, 'prompt_feedback') and \
@@ -370,6 +372,7 @@ async def openai_fake_stream_generator(
     try:
         raw_response_obj = await api_call_task 
         openai_response_dict = raw_response_obj.model_dump(exclude_unset=True, exclude_none=True)
+        openai_usage(openai_response_dict)
 
         if app_config.SAFETY_SCORE and hasattr(raw_response_obj, "choices") and raw_response_obj.choices:
             for i, choice_obj in enumerate(raw_response_obj.choices):
@@ -492,6 +495,7 @@ async def execute_gemini_call(
                         raise ValueError("Gemini returned an empty stream")
                     chunk = first_chunk
                     while chunk is not None:
+                        gemini_usage(chunk)
                         yield convert_chunk_to_openai(chunk, request_obj.model, response_id_for_stream, text_tool=text_tool)
                         if text_tool and text_tool.finished:
                             break
@@ -518,6 +522,7 @@ async def execute_gemini_call(
             contents=actual_prompt_for_call,
             config=gen_config_dict # Pass the dictionary directly
         )
+        gemini_usage(response_obj_call)
         if hasattr(response_obj_call, 'prompt_feedback') and \
            hasattr(response_obj_call.prompt_feedback, 'block_reason') and \
            response_obj_call.prompt_feedback.block_reason:

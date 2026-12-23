@@ -13,6 +13,15 @@ This service acts as a compatibility layer, providing an OpenAI-compatible API i
 
 The codebase is designed with modularity and maintainability in mind, located primarily within the [`app/`](app/) directory.
 
+## 手机监控面板
+
+在 Termux 项目目录运行 `bash start_termux.sh`，用同一台手机的浏览器打开 [中转监控](http://127.0.0.1:8050/dashboard)。如果改过端口，使用启动时显示的地址。用酒馆连接中转的 `API_KEY` 登录，Google 的 Key 留在服务端。原有的 `/` 健康检查和 `/v1` 接口保持不变。
+
+- 可按模型筛选最近 20、50 或 200 次请求。首字从中转收到请求算到首次发出正文或工具参数，包含退避等待，忽略空心跳、思考和反截断工具的空开头。耗时截止到响应发完。胜率按正常完成且有输出的请求计算，取消不计胜负，重试不会重复计局。
+- 总 Token 采用上游返回的累计值，缺失时显示 —。统计供排查性能使用，不能代替计费明细。趋势图显示筛选结果中最近 30 次请求，橙点标出遭遇限流的请求。
+- 无需额外安装前端服务。页面在后台时停止轮询。统计接口 `GET /v1/stats` 沿用中转的鉴权，同一中转的使用者可查看共同的统计。单进程运行时，最近 200 条记录保存在内存，默认追加到 `~/.vertex2openai/requests.jsonl`，超过 400 条时压缩为最近 200 条。只记录模型、时间、状态及数值，不保存聊天内容或密钥。设置 `METRICS_PATH=` 可关闭文件读写，多进程部署建议关闭文件读写或按进程指定不同文件。
+- Express 原生接口在收到 429 后会按模型和 Key 暂停请求，跳过仍在等待的 Key。等待时间采用带随机偏移的指数退避，并遵守上游的 `Retry-After` 或 `retryDelay`。如果所有可用 Key 都需要等待超过 `RETRY_429_MAX_DELAY`，会返回错误及建议重试秒数。已经开始输出的流不会自动重发。OpenAI 直连和假流式在开始发送响应后的错误不进入此重试流程。
+
 ## Key Features
 
 -   **OpenAI-Compatible Endpoints:** Provides standard [`/v1/chat/completions`](app/routes/chat_api.py:0) and [`/v1/models`](app/routes/models_api.py:0) endpoints.

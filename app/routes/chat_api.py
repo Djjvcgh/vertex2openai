@@ -1,9 +1,12 @@
 import asyncio
 import json
+import math
 import random
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 # Google specific imports
 from google.genai import types
@@ -26,6 +29,8 @@ from api_helpers import (
 from openai_handler import OpenAIDirectHandler
 from project_id_discovery import discover_project_id
 import config as app_config
+import metrics
+from limits import backoff, cooldowns, is_limited, retry_after
 
 router = APIRouter()
 
@@ -63,6 +68,8 @@ _RETRYABLE_MARKERS = _TRANSIENT_MARKERS + (
 
 def _is_transient_express_error(exc: Exception) -> bool:
     """Return True for rate-limit / temporary upstream errors worth retrying after backoff."""
+    if getattr(exc, "code", None):
+        return str(exc.code) in ("429", "503", "504")
     msg = str(exc)
     if "400" in msg and "INVALID_ARGUMENT" in msg:
         return False
@@ -71,6 +78,8 @@ def _is_transient_express_error(exc: Exception) -> bool:
 
 def _is_retryable_express_error(exc: Exception) -> bool:
     """Return True when an Express request failure warrants failing over to the next key."""
+    if getattr(exc, "code", None):
+        return _is_transient_express_error(exc) or str(exc.code) in ("401", "403")
     msg = str(exc)
     if "400" in msg and "INVALID_ARGUMENT" in msg:
         return False
@@ -87,6 +96,26 @@ async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -
         await asyncio.sleep(step)
         remaining -= step
     return await fastapi_request.is_disconnected()
+
+
+async def _close_client(client):
+    try:
+        await client.aio.aclose()
+        client.close()
+    except Exception:
+        print("WARNING: Could not close Gemini client.")
+
+
+def _limited_response(seconds, code=429):
+    seconds = max(1, math.ceil(seconds))
+    reason = "暂时限流" if code == 429 else "暂时不可用"
+    return JSONResponse(
+        status_code=code, headers={"Retry-After": str(seconds)},
+        content=create_openai_error_response(
+            code, f"Vertex Express {code}：当前模型{reason}，建议 {seconds} 秒后重试。",
+            "rate_limit_error" if code == 429 else "server_error",
+        ),
+    )
 
 
 def _get_ordered_express_keys(express_key_manager: Any) -> List[Tuple[int, str]]:
@@ -228,6 +257,7 @@ async def _invoke_gemini_request(
 
 @router.post("/v1/chat/completions")
 async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api_key: str = Depends(get_api_key)):
+    record = metrics.begin(request.model)
     try:
         credential_manager_instance = fastapi_request.app.state.credential_manager
         express_key_manager_instance = fastapi_request.app.state.express_key_manager
@@ -274,6 +304,8 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             base_model_name = base_model_name[len(PAY_PREFIX):]
 
         if is_openai_direct_model:
+            if record:
+                record.attempts = 1
             suffix_to_remove = OPENAI_SEARCH_SUFFIX if is_openai_search_model else OPENAI_DIRECT_SUFFIX
             temp_base = request.model[:-len(suffix_to_remove)]
             if temp_base.startswith(EXPRESS_PREFIX):
@@ -328,16 +360,43 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             max_rounds = app_config.RETRY_429_ROUNDS
             last_error: Optional[Exception] = None
             disconnected = False
+            unavailable = set()
 
             for round_idx in range(max_rounds):
                 round_saw_transient = False
+                # Cooldowns are shared by concurrent requests, never across models.
+                eligible = [idx for idx, _ in ordered_keys if idx not in unavailable]
+                if not eligible:
+                    break
+                delay, code = cooldowns.earliest(base_model_name, eligible)
+                if delay > app_config.RETRY_429_MAX_DELAY_SECONDS:
+                    return _limited_response(delay, code)
+                if delay > 0:
+                    if record:
+                        record.wait_start = time.monotonic()
+                    try:
+                        if await _sleep_unless_disconnected(fastapi_request, delay):
+                            disconnected = True
+                            break
+                    finally:
+                        if record:
+                            record.waited += time.monotonic() - record.wait_start
+                            record.wait_start = None
                 for attempt, (original_idx, key_val) in enumerate(ordered_keys):
+                    if original_idx in unavailable:
+                        continue
+                    if cooldowns.remaining(base_model_name, original_idx) > 0:
+                        round_saw_transient = True
+                        continue
                     if await fastapi_request.is_disconnected():
                         disconnected = True
                         break
+                    client_to_use = None
                     try:
+                        if record:
+                            record.attempts += 1
                         client_to_use = await _build_express_client(key_val, base_model_name, request.model, attempt, total_keys, original_idx)
-                        return await _invoke_gemini_request(
+                        response = await _invoke_gemini_request(
                             client_to_use=client_to_use,
                             base_model_name=base_model_name,
                             gen_config_dict=gen_config_dict,
@@ -347,11 +406,20 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                             is_encrypted_model=is_encrypted_model,
                             is_encrypted_full_model=is_encrypted_full_model,
                         )
+                        response.background = BackgroundTask(_close_client, client_to_use)
+                        client_to_use = None
+                        return response
                     except Exception as e:
                         last_error = e
                         is_transient = _is_transient_express_error(e)
                         if is_transient:
                             round_saw_transient = True
+                            delay = max(backoff(round_idx), retry_after(e))
+                            cooldowns.pause(base_model_name, original_idx, delay, 429 if is_limited(e) else 503)
+                            if record and is_limited(e):
+                                record.limits += 1
+                        elif _is_retryable_express_error(e):
+                            unavailable.add(original_idx)
                         print(f"WARNING: Round {round_idx + 1}/{max_rounds} Attempt {attempt + 1}/{total_keys} failed for Express key index {original_idx}: {e}")
                         if not _is_retryable_express_error(e):
                             disconnected = False
@@ -359,24 +427,21 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                             break
                         if attempt + 1 < total_keys:
                             print("INFO: Failing over to next Express API key...")
+                    finally:
+                        if client_to_use is not None:
+                            await _close_client(client_to_use)
 
                 if disconnected or not round_saw_transient or round_idx + 1 >= max_rounds:
                     break
 
-                delay = min(
-                    app_config.RETRY_429_DELAY_SECONDS * (1.5 ** round_idx),
-                    app_config.RETRY_429_MAX_DELAY_SECONDS,
-                )
-                print(f"INFO: All Express key(s) hit transient limit on round {round_idx + 1}/{max_rounds}. Retrying in {delay:.1f}s...")
-                if await _sleep_unless_disconnected(fastapi_request, delay):
-                    print("INFO: Client disconnected during retry backoff; stopping Express retries.")
-                    disconnected = True
-                    break
-
             if disconnected:
                 return JSONResponse(status_code=499, content=create_openai_error_response(499, "Client disconnected during auto-retry.", "client_closed_request"))
-            if last_error and _is_transient_express_error(last_error) and ("429" in str(last_error) or "RESOURCE_EXHAUSTED" in str(last_error)):
-                return JSONResponse(status_code=429, content=create_openai_error_response(429, str(last_error), "rate_limit_error"))
+            if last_error is None or _is_transient_express_error(last_error):
+                active_keys = [i for i, _ in ordered_keys if i not in unavailable]
+                delay, code = cooldowns.earliest(base_model_name, active_keys)
+                if last_error is not None and not delay:
+                    code = 429 if is_limited(last_error) else 503
+                return _limited_response(delay, code)
             raise last_error if last_error else RuntimeError("All Express API keys failed.")
 
         print(f"INFO: Model '{request.model}' is an SA credential request for Gemini. Attempting SA credentials.")
@@ -386,6 +451,8 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             print(f"ERROR: {error_msg}")
             return JSONResponse(status_code=401, content=create_openai_error_response(401, error_msg, "authentication_error"))
 
+        if record:
+            record.attempts = 1
         client_to_use = genai.Client(vertexai=True, credentials=rotated_credentials, project=rotated_project_id, location="global")
         print(f"INFO: Using SA credential for Gemini model {request.model} (project: {rotated_project_id})")
         return await _invoke_gemini_request(

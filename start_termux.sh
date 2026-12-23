@@ -33,6 +33,7 @@ PORT="${PORT:-8050}"
 
 echo "============================================="
 echo "酒馆 Base URL: http://${HOST}:${PORT}/v1"
+echo "中转监控面板 : http://${HOST}:${PORT}/dashboard"
 echo "酒馆 API Key : ${API_KEY:-123456}"
 echo "假流式模式   : ${FAKE_STREAMING:-false}"
 echo "============================================="

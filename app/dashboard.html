@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>中转监控 · Vertex</title>
+<style>
+:root{--ink:#16263b;--sub:#607087;--line:#e1e7ed;--teal:#007f73;--blue:#465bd4;--pale:#cbd5fa;--amber:#ad550c}
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}header{background:#122239;color:white}.wrap{width:min(1080px,93%);margin:auto}.row,header .wrap{display:flex;align-items:center;gap:10px}header .wrap{height:62px}header b{font-size:17px;letter-spacing:.3px}header svg{width:30px}header small{color:#c0cbda}header button{background:#ffffff12;border-color:#ffffff29;color:white}#signal{margin-left:auto}#signal.live:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;background:#53e8bd}
+button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white;border:1px solid #d4dde8;border-radius:9px;min-height:38px;max-width:100%}button,select{cursor:pointer}button:hover,select:hover{border-color:var(--blue)}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus,select:focus{outline:3px solid #a9b7fa}h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:-.4px}h2{font-size:16px}small,.sub,details{font-size:12px;color:var(--sub)}
+.panel{background:#fff;border:1px solid var(--line);border-radius:15px;padding:20px;min-width:0;box-shadow:0 2px 4px #1b315304}
+#gate{max-width:390px;margin:12vh auto;padding:30px}#gate label,#gate input,#gate button{display:block;width:100%;margin-top:14px}#gate p{margin-top:8px}#gate button{background:var(--blue);border:none;color:white;font-weight:bold;padding:11px}#gate input{margin-top:5px;padding:11px}#warn,#bad{color:#a34316}
+.tools{justify-content:space-between;margin:26px 0 18px;flex-wrap:wrap}.tools .row{max-width:100%}#model{min-width:0;max-width:320px}.tools button,#range{flex:none}#refresh{display:grid;place-items:center;padding:7px 10px}
+.kpis,.split{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:14px}.kpis article{position:relative;overflow:hidden}.kpis b{display:block;font-size:clamp(22px,3vw,32px);margin:6px 0;letter-spacing:-.8px;line-height:1.45}.kpis article:first-child{border-top:3px solid var(--teal);padding-top:18px}.kpis article:first-child b{color:var(--teal)}.kpis article:nth-child(2) b{color:var(--blue)}.kpis span{color:#42536b;font-size:13px}
+.split{grid-template-columns:1.85fr 1fr}.between{justify-content:space-between;flex-wrap:wrap}.legend i{width:9px;height:9px;border-radius:3px;display:inline-block;margin:0 4px 0 9px;background:var(--blue)}.legend i:nth-child(2){background:var(--pale)}.legend i:nth-child(3){background:#e68935;border-radius:50%}
+#chart{width:100%;display:block;height:143px;margin:12px 0 7px;touch-action:pan-y}#detail{min-height:20px;display:block}#models>div{margin-top:16px}.track{height:6px;background:#ecf0f5;margin:6px 0;border-radius:5px}.track div{height:100%;border-radius:inherit;background:#13a394}#models strong{font-size:13px;overflow-wrap:anywhere;min-width:0}#models .row{flex-wrap:nowrap}#models{max-height:200px;overflow:auto}
+#active p,#warn:not(:empty){padding:10px 14px;border-radius:9px;background:#e5edff;margin:10px 0;overflow-wrap:anywhere}#warn:not(:empty){background:#fff0e4}
+.line{display:grid;grid-template-columns:1.1fr 2.35fr .95fr .82fr .82fr 1fr .8fr 1fr;gap:8px;align-items:center;padding:13px 0;border-bottom:1px solid #ebeff3;font-size:13px}.line:last-child{border:0}.line>span:nth-child(n+4){text-align:right}.line .name{word-break:break-word;font-weight:550}.line small{display:block}.head{color:var(--sub);font-size:12px;margin-top:10px}.tag{font-size:12px;justify-self:start;padding:3px 9px;border-radius:6px;color:#a34229;background:#fff0e9}.ok{color:var(--teal);background:#e3f6f0}.cancelled{color:#5f6e83;background:#edf1f5}.limited{color:var(--amber);font-weight:bold}.blank{text-align:center;color:var(--sub);padding:35px 0}#more{margin:14px auto 0;display:block}details{margin:16px 0 32px}summary{cursor:pointer}details p{margin:7px 0}
+@media(max-width:760px){.wrap{width:calc(100% - 28px)}header .wrap{height:55px;gap:7px}header b{font-size:15px}header button{font-size:12px;padding:4px 9px;min-height:32px}.tools{margin:17px 0 12px}.tools .row{width:100%;gap:7px}h1{font-size:21px}#model{flex:1;max-width:none}.panel{padding:14px;border-radius:12px}.kpis,.split{gap:9px;margin-bottom:9px}.kpis{grid-template-columns:1fr 1fr}.kpis article:first-child{padding-top:12px}.kpis b{font-size:clamp(20px,6vw,28px);margin:4px 0}.split{grid-template-columns:1fr}#chart{height:122px}.line{grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 3px;padding:14px 0;font-size:12px}.line.head{display:none}.line .name{grid-column:1/4;grid-row:1}.line>span:first-child{grid-column:1/4;grid-row:2;font-size:11px;color:var(--sub);margin-top:-8px}.line>span:first-child small{display:inline;margin-left:6px}.line .tag{grid-column:4/6;grid-row:1/3;justify-self:end}.line>span:nth-child(n+4){text-align:left;overflow-wrap:anywhere}.line>span:nth-child(n+4):before{display:block;content:attr(data-title);font-size:11px;color:var(--sub);font-weight:400}.line>span:last-child{text-align:right}.legend i{margin-left:6px}#signal{font-size:11px}}
+</style>
+<header><div class="wrap">
+<svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M2 8L14 28L29 4H21L14 16L9 8Z" fill="#69e5cf"/><path d="M2 4H12L15 9" stroke="#9cacff" stroke-width="3"/></svg>
+<b>Vertex 中转</b><small id="signal">本地监控</small><button id="lock" hidden>锁定</button>
+</div></header>
+<main class="wrap">
+<form class="panel" id="gate">
+<h1>查看请求统计</h1><p class="sub">使用酒馆连接中转时填写的 API Key。</p>
+<label for="key">中转访问密码</label><input id="key" type="password" autocomplete="off" required placeholder="输入中转 API Key">
+<p id="bad" role="alert"></p><button>打开监控面板</button><p class="sub">密码仅在当前页面使用，刷新后需重新输入。</p>
+</form>
+<section id="board" hidden>
+<div class="tools row"><h1>请求概览</h1><div class="row">
+<select id="model" aria-label="筛选模型"><option value="">全部模型</option></select>
+<select id="range" aria-label="统计范围"><option value="20">最近 20 次</option><option value="50" selected>最近 50 次</option><option value="200">最近 200 次</option></select>
+<button id="refresh" aria-label="立即刷新" title="立即刷新"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/></svg></button></div></div>
+<p id="warn" role="alert"></p><div id="active"></div>
+<div id="kpis" class="kpis"></div>
+<div class="split">
+<section class="panel"><div class="row between"><h2>耗时趋势</h2><small class="legend"><i></i>首字前<i></i>输出阶段<i></i>遇到 429</small></div>
+<canvas id="chart" aria-label="最近 30 次请求耗时，从左到右按时间排列" tabindex="0"></canvas>
+<small id="detail"></small></section>
+<section class="panel"><div class="row between"><h2>模型胜率</h2><small id="recover"></small></div><div id="models"></div></section>
+</div>
+<section class="panel"><div class="row between"><h2>请求记录</h2><small id="summary"></small></div>
+<div class="head line"><span>开始时间</span><span>模型</span><span>结果</span><span>首字</span><span>耗时</span><span>Token</span><span>尝试</span><span>等待</span></div>
+<div id="logs"></div><button id="more" hidden>查看更多</button></section>
+<details><summary id="storage"></summary>
+<p>每次已通过验证的聊天请求计一局。胜率 = 收到正文或工具参数且正常结束的局数 ÷ 已结束局数。取消不计胜负，截断、空回复和报错均记为未胜。</p>
+<p>首字从中转接收请求算起，包含等待和重试，排除思考、心跳和反截断工具的空开头。平均首字只统计有输出的请求。耗时到中转发完响应为止。平均和累计耗时不含取消。</p>
+<p>尝试和等待统计中转对 Express 的 Key 调用和退避时间。橙色圆点标记遇到过 429 的请求。总 Token 按上游回报累计，可能含思考，未回报显示为 —。统计不含聊天正文。</p>
+</details></section></main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), numbers=new Intl.NumberFormat("zh-CN");
+const fmt=n=>n==null?"—":numbers.format(n), sec=n=>n==null?"—":(n/1000).toFixed(n<10000?2:1)+"s";
+const mean=(rows,k)=>{let v=rows.map(r=>r[k]).filter(n=>n!=null);return v.length?v.reduce((a,b)=>a+b,0)/v.length:null};
+const sum=(rows,k)=>rows.reduce((a,r)=>a+(r[k]||0),0), won=r=>r.status==="ok", counted=r=>r.status!=="cancelled";
+const rate=rows=>rows.length?+(100*rows.filter(won).length/rows.length).toFixed(1)+"%":"—";
+const hit=r=>r.limits>0||r.status==="429", name=m=>m.replace(/^\[(EXPRESS|PAY)\]\s*/,""), time=t=>new Date(t).toTimeString().slice(0,8);
+const status=r=>({ok:"成功",error:"异常",length:"截断",empty:"空回复",blocked:"拦截",cancelled:"已取消",429:"限流 429"})[r.status]||r.status;
+function add(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
+let password="",data,rows=[],limit=10,index=-1,timer,controller;
+function render(){
+ const models=[...new Set(data.active.concat(data.recent).map(r=>r.model))];
+ const select=$("model"),previous=select.value;
+ select.replaceChildren(new Option("全部模型",""),...models.map(m=>new Option(m,m)));
+ if(models.includes(previous))select.value=previous;
+ const match=r=>!select.value||r.model===select.value;
+ rows=data.recent.filter(match).slice(0,+$("range").value);
+ const played=rows.filter(counted),limits=played.filter(hit),tokens=rows.filter(r=>r.tokens!=null);
+ $("active").replaceChildren();
+ for(const r of data.active.filter(match))add($("active"),"p",name(r.model)+" · "+(r.status==="waiting"?"退避等待":r.first==null?"等待首字":"正在输出")+" · "+sec(r.elapsed)+" · 遇到 429 共 "+r.limits+" 次");
+ $("kpis").replaceChildren();
+ for(const [title,value,note] of [
+ ["生成胜率",rate(played),played.filter(won).length+" 胜 / "+played.length+" 局"],
+ ["平均首字",sec(mean(played,"first")),"遇到 429 共 "+limits.length+" 局"],
+ ["平均耗时",sec(mean(played,"elapsed")),"累计 "+sec(sum(played,"elapsed"))],
+ ["总 Token",tokens.length?fmt(sum(tokens,"tokens")):"—",tokens.length+" / "+rows.length+" 次有用量"]]){
+   const card=add($("kpis"),"article",null,"panel");add(card,"span",title);add(card,"b",value);add(card,"small",note)
+ }
+ $("models").replaceChildren();
+ $("recover").textContent=limits.length?"限流后成功 "+limits.filter(won).length+" / "+limits.length:"";
+ for(const key of new Set(played.map(r=>r.model))){
+   const group=played.filter(r=>r.model===key),box=add($("models"),"div"),line=add(box,"div",null,"row between");
+   add(line,"strong",name(key)).title=key;add(line,"b",rate(group));add(add(box,"div",null,"track"),"div").style.width=rate(group);
+   add(box,"small",group.filter(won).length+" / "+group.length+" 胜　首字 "+sec(mean(group,"first"))+"　429 × "+group.filter(hit).length);
+ }
+ if(!played.length)add($("models"),"p","暂无已完成的请求","blank");
+ $("summary").textContent=rows.length+" 条 · 取消 "+(rows.length-played.length)+" 条";
+ $("storage").textContent="统计口径 · "+(data.persistent?"本地保存":"仅内存")+" · 最近 "+data.limit+" 条";
+ draw();table();
+}
+function table(){
+ $("logs").replaceChildren();
+ for(const r of rows.slice(0,limit)){
+   const line=add($("logs"),"div",null,"line"),d=new Date(r.time);
+   add(add(line,"span",time(r.time)),"small",(d.getMonth()+1)+" 月 "+d.getDate()+" 日");
+   add(line,"span",name(r.model),"name").title=r.model;
+   add(line,"span",status(r),"tag "+r.status);
+   [sec(r.first),sec(r.elapsed),fmt(r.tokens),r.attempts,sec(r.wait)].forEach((v,i)=>{
+     const cell=add(line,"span",v,i===3&&hit(r)?"limited":"");cell.dataset.title=["首字","耗时","Token","尝试","等待"][i];
+     if(i===3&&r.limits)add(cell,"small","429×"+r.limits,"limited")
+   })
+ }
+ if(!rows.length)add($("logs"),"p","用酒馆发送一条消息后，请求记录会出现在这里。","blank");
+ $("more").hidden=limit>=rows.length;
+}
+const canvas=$("chart");
+function draw(){
+ if($("board").hidden)return;
+ const items=rows.slice(0,30).reverse(),w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.min(2,devicePixelRatio||1);
+ canvas.width=w*scale;canvas.height=h*scale;
+ const ctx=canvas.getContext("2d");ctx.scale(scale,scale);ctx.font="11px system-ui";ctx.fillStyle="#67778d";
+ const top=Math.max(2,Math.ceil(Math.max(0,...items.map(r=>r.elapsed))/2000)*2),step=(w-42)/Math.max(1,items.length);
+ for(let i=0;i<=2;i++){
+   const y=h-7-(h-22)*i/2;ctx.fillText(top*i/2+"s",0,y+3);ctx.fillStyle="#e6ebf1";ctx.fillRect(39,y,w-39,1);ctx.fillStyle="#67778d"
+ }
+ if(!items.length){$("detail").textContent="等待首条记录";return}
+ const at=index<0?items.length-1:Math.min(index,items.length-1);
+ items.forEach((r,i)=>{
+   const x=42+step*(i+.5),bar=Math.min(24,step*.65),height=Math.max(2,r.elapsed/1000/top*(h-22)),a=h-7-height;
+   ctx.globalAlpha=i===at?1:.78;ctx.fillStyle=won(r)?"#becaf9":"#c8d0dc";ctx.fillRect(x-bar/2,a,bar,height);
+   if(r.first!=null){ctx.fillStyle="#465bd4";ctx.fillRect(x-bar/2,h-7,bar,-Math.max(1,r.first/1000/top*(h-22)))}
+   if(hit(r)){ctx.fillStyle="#e68935";ctx.beginPath();ctx.arc(x,a-5,3,0,Math.PI*2);ctx.fill()}
+   if(i===at){ctx.fillStyle="#16263b";ctx.fillRect(x-bar/2,h-3,bar,2)}
+ });
+ const r=items[at];$("detail").textContent=time(r.time)+" · "+status(r)+" · 首字 "+sec(r.first)+" · 总耗时 "+sec(r.elapsed);
+}
+canvas.onpointermove=canvas.onpointerdown=e=>{index=Math.max(0,Math.floor((e.offsetX-42)*Math.min(rows.length,30)/(canvas.clientWidth-42)));draw()};
+canvas.onkeydown=e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){index=Math.min(rows.length-1,29,Math.max(0,(index<0?Math.min(rows.length,30)-1:index)+(e.key==="ArrowLeft"?-1:1)));draw()}};
+window.addEventListener("resize",draw);
+for(const id of ["range","model"])$(id).onchange=()=>{limit=10;index=-1;render()};
+$("more").onclick=()=>{limit+=20;table()};
+function lock(){
+ clearTimeout(timer);controller?.abort();password="";data=null;rows=[];$("key").value="";$("board").hidden=$("lock").hidden=true;$("gate").hidden=false;
+ for(const id of ["active","kpis","models","logs","model","detail","warn","summary","recover"])$(id).replaceChildren();
+ canvas.width=0;$("signal").className="";$("signal").textContent="本地监控";$("key").focus()
+}
+async function load(){
+ clearTimeout(timer);
+ if(controller||!password)return;
+ controller=new AbortController();const timeout=setTimeout(()=>controller?.abort(),10000);
+ $("refresh").disabled=true;$("gate").querySelector("button").disabled=true;
+ try{
+   const res=await fetch("/v1/stats",{headers:{Authorization:"Bearer "+password},cache:"no-store",signal:controller.signal});
+   if(res.status===401||res.status===403){lock();$("bad").textContent="访问密码不正确，请检查中转 API Key。";return}
+   if(!res.ok)throw Error();
+   const next=await res.json();if(!password)return;data=next;
+   $("gate").hidden=true;$("key").value="";$("board").hidden=$("lock").hidden=false;
+   $("signal").textContent=time(Date.now())+" 更新";$("signal").className="live";$("warn").textContent=$("bad").textContent="";render()
+ }catch{
+   if(password){$("signal").className="";$("signal").textContent="未连接";$(data?"warn":"bad").textContent="连接失败，请检查中转是否运行。";if(!data)password=""}
+ }finally{
+   clearTimeout(timeout);controller=null;$("refresh").disabled=false;$("gate").querySelector("button").disabled=false;
+   if(password&&!document.hidden)timer=setTimeout(load,data?.active.length?3000:12000)
+ }
+}
+$("gate").onsubmit=e=>{e.preventDefault();password=$("key").value.trim();load()};
+$("lock").onclick=lock;$("refresh").onclick=load;document.onvisibilitychange=()=>{if(document.hidden)clearTimeout(timer);else load()};
+</script>
+</html>

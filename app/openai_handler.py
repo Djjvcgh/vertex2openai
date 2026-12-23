@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import openai
 
 from models import OpenAIRequest
+from metrics import openai_usage
 from config import VERTEX_REASONING_TAG
 import config as app_config
 from api_helpers import (
@@ -271,6 +272,7 @@ class OpenAIDirectHandler:
                 chunk_count += 1
                 try:
                     chunk_as_dict = chunk.model_dump(exclude_unset=True, exclude_none=True)
+                    openai_usage(chunk_as_dict)
                     
                     choices = chunk_as_dict.get('choices')
                     if choices and isinstance(choices, list) and len(choices) > 0:
