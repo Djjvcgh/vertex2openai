@@ -16,6 +16,7 @@ from config import VERTEX_REASONING_TAG
 import config as app_config
 from api_helpers import (
     create_openai_error_response,
+    stream_error_response,
     openai_fake_stream_generator,
     StreamingReasoningProcessor
 )
@@ -389,7 +390,7 @@ class OpenAIDirectHandler:
                 error_msg = error_msg[:1024] + "..."
             error_msg_full = f"Error during OpenAI streaming for {request.model}: {error_msg}"
             print(f"ERROR: {error_msg_full}")
-            error_response = create_openai_error_response(500, error_msg_full, "server_error")
+            error_response = stream_error_response(stream_error, error_msg_full)
             yield f"data: {json.dumps(error_response)}\n\n"
             yield "data: [DONE]\n\n"
     

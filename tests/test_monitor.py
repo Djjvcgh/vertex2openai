@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from google.genai import types
+from google.genai import errors, types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import auth
@@ -96,6 +96,78 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(row["elapsed"], row["first"])
         client.aio.aclose.assert_awaited_once()
         client.close.assert_called_once()
+
+    async def test_live_retry_and_incremental_stats(self):
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+        async def hold(request, seconds):
+            waiting.set()
+            await resume.wait()
+            chat_api.cooldowns.until.clear()
+            return False
+
+        self.build.side_effect = [limited("12"), client_for(event({"text": "ok"}, "STOP"))]
+        before = (await self.http.get("/v1/stats", headers=self.headers)).json()
+        url = "/v1/stats?since=" + before["revision"]
+        with patch.object(chat_api, "_sleep_unless_disconnected", hold), patch.object(config, "RETRY_429_ROUNDS", 100):
+            task = asyncio.create_task(self.chat())
+            await asyncio.wait_for(waiting.wait(), 3)
+            try:
+                snap = (await self.http.get(url, headers=self.headers)).json()
+                self.assertNotIn("recent", snap)
+                active, = snap["active"]
+                self.assertEqual((active["round"], active["round_limit"], active["next_round"]), (1, 100, 2))
+                self.assertEqual((active["status"], active["wait_code"]), ("waiting", 429))
+                self.assertTrue(0 < active["retry_in_ms"] <= active["delay_ms"] <= 12000)
+                await asyncio.sleep(0.02)
+                second = (await self.http.get(url, headers=self.headers)).json()["active"][0]
+                self.assertLess(second["retry_in_ms"], active["retry_in_ms"])
+            finally:
+                resume.set()
+                await task
+        result = (await self.http.get(url, headers=self.headers)).json()
+        self.assertFalse(result["active"])
+        self.assertEqual(result["recent"][0]["status"], "ok")
+        self.assertNotIn("retry_in_ms", result["recent"][0])
+
+    async def test_multiple_keys_one_round(self):
+        async def build(key, *_):
+            if key == "a":
+                raise limited()
+            row = metrics.current.get().snapshot()
+            self.assertEqual((row["round"], row["attempts"], row["retry_in_ms"]), (1, 2, None))
+            return client_for(event({"text": "ok"}, "STOP"))
+        self.build.side_effect = build
+        with patch.object(app.state.express_key_manager, "express_keys", ["a", "b"]):
+            self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual(self.history.rows[-1]["attempts"], 2)
+
+    async def test_rate_limit_after_output_keeps_partial_text_without_replay(self):
+        exc = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}},
+                                 response=httpx.Response(200))
+        self.build.return_value = client_for(event({"text": "partial"}), exc)
+        response = await self.chat()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text.count("partial"), 1)
+        self.assertIn('"code": 429', response.text)
+        self.assertEqual(response.text.count("[DONE]"), 1)
+        self.assertEqual(self.build.await_count, 1)
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["limits"]), ("stream_429", 1))
+        self.assertIsNotNone(row["first"])
+
+    async def test_rate_limit_after_thought_is_before_output(self):
+        self.build.return_value = client_for(event({"text": "thinking", "thought": True}), limited())
+        await self.chat()
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["first"], row["limits"]), ("429", None, 1))
+
+    async def test_old_limit_does_not_turn_length_into_stream_limit(self):
+        self.build.side_effect = [limited(), client_for(event({"text": "partial"}, "MAX_TOKENS"))]
+        with patch.object(chat_api, "backoff", return_value=0.01):
+            await self.chat()
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["limits"]), ("length", 1))
 
     async def test_retry_after_and_model_isolation(self):
         self.build.side_effect = [limited("90"), client_for(event({"text": "ok"}, "STOP", 18))]

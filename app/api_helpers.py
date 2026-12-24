@@ -21,6 +21,7 @@ from message_processing import (
 import config as app_config
 from config import VERTEX_REASONING_TAG
 from metrics import gemini_usage, openai_usage
+from limits import is_limited
 
 class StreamingReasoningProcessor:
     def __init__(self, tag_name: str = VERTEX_REASONING_TAG):
@@ -107,6 +108,14 @@ class StreamingReasoningProcessor:
 
 def create_openai_error_response(status_code: int, message: str, error_type: str) -> Dict[str, Any]:
     return {"error": {"message": message, "type": error_type, "code": status_code, "param": None}}
+
+
+def stream_error_response(exc: Exception, message: str) -> Dict[str, Any]:
+    # Headers have already been sent. Preserve rate limits in the SSE error event.
+    if is_limited(exc):
+        return create_openai_error_response(429, "上游流式请求遇到限流 (429 RESOURCE_EXHAUSTED)。", "rate_limit_error")
+    return create_openai_error_response(500, message, "server_error")
+
 
 def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
     config: Dict[str, Any] = {}
@@ -337,7 +346,7 @@ async def gemini_fake_stream_generator(
         print(f"ERROR: {err_msg_detail}")
         sse_err_msg_display = str(e_outer_gemini)
         if len(sse_err_msg_display) > 512: sse_err_msg_display = sse_err_msg_display[:512] + "..."
-        err_resp_sse = create_openai_error_response(500, sse_err_msg_display, "server_error")
+        err_resp_sse = stream_error_response(e_outer_gemini, sse_err_msg_display)
         json_payload_error = json.dumps(err_resp_sse)
         if not is_auto_attempt:
             yield f"data: {json_payload_error}\n\n"
@@ -411,7 +420,7 @@ async def openai_fake_stream_generator(
         print(f"ERROR: {err_msg_detail}")
         sse_err_msg_display = str(e_outer)
         if len(sse_err_msg_display) > 512: sse_err_msg_display = sse_err_msg_display[:512] + "..."
-        err_resp_sse = create_openai_error_response(500, sse_err_msg_display, "server_error")
+        err_resp_sse = stream_error_response(e_outer, sse_err_msg_display)
         json_payload_error = json.dumps(err_resp_sse)
         if not is_auto_attempt:
             yield f"data: {json_payload_error}\n\n"
@@ -507,7 +516,7 @@ async def execute_gemini_call(
                     err_msg_detail_stream = f"Streaming Error (Gemini API, model string: '{model_to_call}'): {type(e_stream_call).__name__} - {str(e_stream_call)}"
                     print(f"ERROR: {err_msg_detail_stream}")
                     s_err = str(e_stream_call); s_err = s_err[:1024]+"..." if len(s_err)>1024 else s_err
-                    err_resp = create_openai_error_response(500,s_err,"server_error")
+                    err_resp = stream_error_response(e_stream_call, s_err)
                     j_err = json.dumps(err_resp)
                     # The HTTP response has already begun. End the SSE stream cleanly.
                     yield f"data: {j_err}\n\n"

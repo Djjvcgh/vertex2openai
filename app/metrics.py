@@ -24,6 +24,7 @@ class History:
         self.path = Path(path) if path else None
         self.rows = deque(maxlen=LIMIT)
         self.active = set()
+        self.revision = str(time.time_ns())
         self.writes = 0
         if self.path and self.path.exists():
             try:
@@ -44,6 +45,7 @@ class History:
         self.active.discard(record)
         row = record.snapshot(status)
         self.rows.append(row)
+        self.revision = str(time.time_ns())
         if not self.path:
             return
         try:
@@ -77,15 +79,34 @@ class Record:
         self.limits = self.attempts = 0
         self.waited = 0
         self.wait_start = None
+        self.round = 0
+        self.round_limit = self.next_round = self.retry_at = self.wait_code = None
         self.tool = ""
+
+    def begin_wait(self, next_round, delay, code):
+        self.wait_start = time.monotonic()
+        self.retry_at = self.wait_start + delay
+        self.next_round = next_round
+        self.wait_code = code
+
+    def end_wait(self):
+        self.waited += time.monotonic() - self.wait_start
+        self.wait_start = self.next_round = self.retry_at = self.wait_code = None
 
     def snapshot(self, status=None):
         now = self.end or time.monotonic()
         waiting = self.wait_start is not None
         wait = self.waited + (now - self.wait_start if waiting else 0)
-        return dict(time=self.time, model=self.model, status=status or ("waiting" if waiting else "active"),
+        row = dict(time=self.time, model=self.model, status=status or ("waiting" if waiting else "active"),
                     first=self.first, elapsed=round((now - self.start) * 1000), tokens=self.tokens,
                     limits=self.limits, attempts=self.attempts, wait=round(wait * 1000))
+        # Keep the persisted history schema compatible with earlier versions.
+        if status is None and self.round_limit:
+            row.update(round=self.round, round_limit=self.round_limit, next_round=self.next_round,
+                       wait_code=self.wait_code,
+                       delay_ms=round((self.retry_at - self.wait_start) * 1000) if waiting else None,
+                       retry_in_ms=max(0, round((self.retry_at - now) * 1000)) if waiting else None)
+        return row
 
     def usage(self, value):
         # Counts on streaming chunks are cumulative, not incremental.
@@ -99,8 +120,15 @@ class Record:
         if self.first is not None and b'"finish_reason": null' in body and b'"usage"' not in body:
             return
         payload = json.loads(body[5:] if body.startswith(b"data:") else body)
-        if payload.get("error"):
-            self.reason = "error"
+        error = payload.get("error")
+        if error:
+            if isinstance(error, dict) and (str(error.get("code")) == "429"
+                    or error.get("status") == "RESOURCE_EXHAUSTED" or error.get("type") == "rate_limit_error"):
+                if self.reason != "rate_limit":
+                    self.limits += 1
+                self.reason = "rate_limit"
+            else:
+                self.reason = "error"
             return
         self.usage((payload.get("usage") or {}).get("total_tokens"))
         for choice in payload.get("choices") or []:
@@ -131,6 +159,9 @@ class Record:
                 self.first = round((time.monotonic() - self.start) * 1000)
 
     def outcome(self, code, complete):
+        # The Tavern reader may disconnect immediately after receiving an SSE error.
+        if self.reason == "rate_limit":
+            return "stream_429" if self.first is not None else "429"
         if code == 499 or not complete:
             return "cancelled"
         if code >= 400:
@@ -216,6 +247,9 @@ async def dashboard():
 
 
 @router.get("/v1/stats")
-async def stats(key=Depends(get_api_key)):
-    return JSONResponse({"recent": list(reversed(history.rows)), "active": [r.snapshot() for r in history.active],
-                         "limit": LIMIT, "persistent": bool(history.path)}, headers={"Cache-Control": "no-store"})
+async def stats(since: str = "", key=Depends(get_api_key)):
+    payload = {"active": [r.snapshot() for r in sorted(history.active, key=lambda r: r.start)],
+               "revision": history.revision, "limit": LIMIT, "persistent": bool(history.path)}
+    if since != history.revision:
+        payload["recent"] = list(reversed(history.rows))
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})

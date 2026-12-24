@@ -88,14 +88,14 @@ def _is_retryable_express_error(exc: Exception) -> bool:
 
 async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -> bool:
     """Sleep in short slices and return True if the client disconnected early."""
-    remaining = max(0.0, seconds)
-    while remaining > 0:
+    deadline = time.monotonic() + seconds
+    while True:
         if await fastapi_request.is_disconnected():
             return True
-        step = min(0.5, remaining)
-        await asyncio.sleep(step)
-        remaining -= step
-    return await fastapi_request.is_disconnected()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.5, remaining))
 
 
 async def _close_client(client):
@@ -358,6 +358,8 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
 
             total_keys = len(ordered_keys)
             max_rounds = app_config.RETRY_429_ROUNDS
+            if record:
+                record.round_limit = max_rounds
             last_error: Optional[Exception] = None
             disconnected = False
             unavailable = set()
@@ -373,15 +375,14 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                     return _limited_response(delay, code)
                 if delay > 0:
                     if record:
-                        record.wait_start = time.monotonic()
+                        record.begin_wait(round_idx + 1, delay, code)
                     try:
                         if await _sleep_unless_disconnected(fastapi_request, delay):
                             disconnected = True
                             break
                     finally:
                         if record:
-                            record.waited += time.monotonic() - record.wait_start
-                            record.wait_start = None
+                            record.end_wait()
                 for attempt, (original_idx, key_val) in enumerate(ordered_keys):
                     if original_idx in unavailable:
                         continue
@@ -394,6 +395,7 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                     client_to_use = None
                     try:
                         if record:
+                            record.round = round_idx + 1
                             record.attempts += 1
                         client_to_use = await _build_express_client(key_val, base_model_name, request.model, attempt, total_keys, original_idx)
                         response = await _invoke_gemini_request(
