@@ -3,6 +3,7 @@ import json
 import math
 import random
 import time
+import anyio
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -30,6 +31,7 @@ from openai_handler import OpenAIDirectHandler
 from project_id_discovery import discover_project_id
 import config as app_config
 import metrics
+import relay
 from limits import backoff, cooldowns, is_limited, retry_after
 
 router = APIRouter()
@@ -88,6 +90,10 @@ def _is_retryable_express_error(exc: Exception) -> bool:
 
 async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -> bool:
     """Sleep in short slices and return True if the client disconnected early."""
+    if getattr(fastapi_request.state, "live", False):
+        # LiveResponse owns receive() and cancels us on http.disconnect.
+        await asyncio.sleep(seconds)
+        return False
     deadline = time.monotonic() + seconds
     while True:
         if await fastapi_request.is_disconnected():
@@ -99,15 +105,20 @@ async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -
 
 
 async def _close_client(client):
-    try:
-        await client.aio.aclose()
-        client.close()
-    except Exception:
-        print("WARNING: Could not close Gemini client.")
+    with anyio.CancelScope(shield=True):
+        try:
+            await client.aio.aclose()
+            client.close()
+        except Exception:
+            print("WARNING: Could not close Gemini client.")
 
 
 def _limited_response(seconds, code=429):
     seconds = max(1, math.ceil(seconds))
+    if code == 502:
+        return JSONResponse(status_code=502, headers={"Retry-After": str(seconds)},
+                            content=create_openai_error_response(
+                                502, "首字前上游连接中断，重试未成功。请检查网络或代理。", "upstream_disconnect"))
     reason = "暂时限流" if code == 429 else "暂时不可用"
     return JSONResponse(
         status_code=code, headers={"Retry-After": str(seconds)},
@@ -225,7 +236,7 @@ async def _invoke_gemini_request(
             except Exception as e_auto:
                 last_err = e_auto
                 print(f"Auto-attempt '{attempt['name']}' for model {attempt['model']} failed: {e_auto}")
-                if _is_retryable_express_error(e_auto):
+                if relay.disconnected(e_auto) or _is_retryable_express_error(e_auto):
                     raise
                 await asyncio.sleep(1)
 
@@ -258,6 +269,38 @@ async def _invoke_gemini_request(
 @router.post("/v1/chat/completions")
 async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api_key: str = Depends(get_api_key)):
     record = metrics.begin(request.model)
+    fastapi_request.state.live = bool(request.stream)
+
+    async def open_response():
+        # Native Express consumes its shared retry budget in _dispatch. Other
+        # backends propagate transport failures here, before visible output.
+        for index in range(app_config.RETRY_429_ROUNDS):
+            try:
+                return await _dispatch(fastapi_request, request, record)
+            except Exception as exc:
+                if not relay.disconnected(exc):
+                    raise
+                delay = backoff(index)
+                if record:
+                    record.disconnects += 1
+                if index + 1 >= app_config.RETRY_429_ROUNDS:
+                    return _limited_response(delay, 502)
+                if record:
+                    record.begin_wait(index + 2, delay, 502)
+                try:
+                    if await _sleep_unless_disconnected(fastapi_request, delay):
+                        return JSONResponse(status_code=499, content=create_openai_error_response(
+                            499, "Client disconnected during retry.", "client_closed_request"))
+                finally:
+                    if record:
+                        record.end_wait()
+
+    if request.stream:
+        return relay.LiveResponse(open_response)
+    return await open_response()
+
+
+async def _dispatch(fastapi_request, request, record):
     try:
         credential_manager_instance = fastapi_request.app.state.credential_manager
         express_key_manager_instance = fastapi_request.app.state.express_key_manager
@@ -304,8 +347,6 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             base_model_name = base_model_name[len(PAY_PREFIX):]
 
         if is_openai_direct_model:
-            if record:
-                record.attempts = 1
             suffix_to_remove = OPENAI_SEARCH_SUFFIX if is_openai_search_model else OPENAI_DIRECT_SUFFIX
             temp_base = request.model[:-len(suffix_to_remove)]
             if temp_base.startswith(EXPRESS_PREFIX):
@@ -332,12 +373,18 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
         elif is_4k_image_model:
             base_model_name = base_model_name[:-len("-4k")]
 
+        if record and (is_openai_direct_model or not is_express_model_request):
+            record.attempts += 1
+            record.round = record.attempts
+            record.round_limit = app_config.RETRY_429_ROUNDS
+
         if is_openai_direct_model:
             if is_express_model_request:
                 openai_handler = OpenAIDirectHandler(express_key_manager=express_key_manager_instance)
-                return await openai_handler.process_request(request, base_model_name, is_express=True, is_openai_search=is_openai_search_model)
-            openai_handler = OpenAIDirectHandler(credential_manager=credential_manager_instance)
-            return await openai_handler.process_request(request, base_model_name, is_openai_search=is_openai_search_model)
+            else:
+                openai_handler = OpenAIDirectHandler(credential_manager=credential_manager_instance)
+            return await relay.prime(await openai_handler.process_request(
+                request, base_model_name, is_express=is_express_model_request, is_openai_search=is_openai_search_model))
 
         gen_config_dict = create_generation_config(request)
         _configure_thinking(
@@ -389,7 +436,7 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                     if cooldowns.remaining(base_model_name, original_idx) > 0:
                         round_saw_transient = True
                         continue
-                    if await fastapi_request.is_disconnected():
+                    if not request.stream and await fastapi_request.is_disconnected():
                         disconnected = True
                         break
                     client_to_use = None
@@ -408,22 +455,27 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                             is_encrypted_model=is_encrypted_model,
                             is_encrypted_full_model=is_encrypted_full_model,
                         )
+                        response = await relay.prime(response)
                         response.background = BackgroundTask(_close_client, client_to_use)
                         client_to_use = None
                         return response
                     except Exception as e:
                         last_error = e
-                        is_transient = _is_transient_express_error(e)
+                        network = relay.disconnected(e)
+                        is_transient = network or _is_transient_express_error(e)
                         if is_transient:
                             round_saw_transient = True
                             delay = max(backoff(round_idx), retry_after(e))
-                            cooldowns.pause(base_model_name, original_idx, delay, 429 if is_limited(e) else 503)
-                            if record and is_limited(e):
+                            code = 502 if network else (429 if is_limited(e) else 503)
+                            cooldowns.pause(base_model_name, original_idx, delay, code)
+                            if record and network:
+                                record.disconnects += 1
+                            elif record and code == 429:
                                 record.limits += 1
                         elif _is_retryable_express_error(e):
                             unavailable.add(original_idx)
                         print(f"WARNING: Round {round_idx + 1}/{max_rounds} Attempt {attempt + 1}/{total_keys} failed for Express key index {original_idx}: {e}")
-                        if not _is_retryable_express_error(e):
+                        if not network and not _is_retryable_express_error(e):
                             disconnected = False
                             round_saw_transient = False
                             break
@@ -438,11 +490,11 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
 
             if disconnected:
                 return JSONResponse(status_code=499, content=create_openai_error_response(499, "Client disconnected during auto-retry.", "client_closed_request"))
-            if last_error is None or _is_transient_express_error(last_error):
+            if last_error is None or relay.disconnected(last_error) or _is_transient_express_error(last_error):
                 active_keys = [i for i, _ in ordered_keys if i not in unavailable]
                 delay, code = cooldowns.earliest(base_model_name, active_keys)
                 if last_error is not None and not delay:
-                    code = 429 if is_limited(last_error) else 503
+                    code = 502 if relay.disconnected(last_error) else (429 if is_limited(last_error) else 503)
                 return _limited_response(delay, code)
             raise last_error if last_error else RuntimeError("All Express API keys failed.")
 
@@ -453,22 +505,21 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
             print(f"ERROR: {error_msg}")
             return JSONResponse(status_code=401, content=create_openai_error_response(401, error_msg, "authentication_error"))
 
-        if record:
-            record.attempts = 1
         client_to_use = genai.Client(vertexai=True, credentials=rotated_credentials, project=rotated_project_id, location="global")
         print(f"INFO: Using SA credential for Gemini model {request.model} (project: {rotated_project_id})")
-        return await _invoke_gemini_request(
-            client_to_use=client_to_use,
-            base_model_name=base_model_name,
-            gen_config_dict=gen_config_dict,
-            request=request,
-            is_auto_model=is_auto_model,
-            is_grounded_search=is_grounded_search,
-            is_encrypted_model=is_encrypted_model,
-            is_encrypted_full_model=is_encrypted_full_model,
-        )
+        try:
+            response = await relay.prime(await _invoke_gemini_request(
+                client_to_use, base_model_name, gen_config_dict, request, is_auto_model,
+                is_grounded_search, is_encrypted_model, is_encrypted_full_model))
+        except BaseException:
+            await _close_client(client_to_use)
+            raise
+        response.background = BackgroundTask(_close_client, client_to_use)
+        return response
 
     except Exception as e:
+        if relay.disconnected(e):
+            raise
         error_msg = f"Unexpected error in chat_completions endpoint: {str(e)}"
         print(error_msg)
         return JSONResponse(status_code=500, content=create_openai_error_response(500, error_msg, "server_error"))

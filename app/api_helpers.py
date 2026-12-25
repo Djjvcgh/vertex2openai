@@ -22,6 +22,7 @@ import config as app_config
 from config import VERTEX_REASONING_TAG
 from metrics import gemini_usage, openai_usage
 from limits import is_limited
+import relay
 
 class StreamingReasoningProcessor:
     def __init__(self, tag_name: str = VERTEX_REASONING_TAG):
@@ -112,8 +113,12 @@ def create_openai_error_response(status_code: int, message: str, error_type: str
 
 def stream_error_response(exc: Exception, message: str) -> Dict[str, Any]:
     # Headers have already been sent. Preserve rate limits in the SSE error event.
+    if isinstance(exc, relay.IncompleteStream):
+        return create_openai_error_response(502, message, "upstream_disconnect")
     if is_limited(exc):
         return create_openai_error_response(429, "上游流式请求遇到限流 (429 RESOURCE_EXHAUSTED)。", "rate_limit_error")
+    if str(exc).startswith(("Gemini blocked the prompt:", "Response blocked by Gemini safety filter:")):
+        return create_openai_error_response(400, message, "content_filter")
     return create_openai_error_response(500, message, "server_error")
 
 
@@ -307,23 +312,11 @@ async def gemini_fake_stream_generator(
     model_name_for_log = getattr(gemini_client_instance, 'model_name', 'unknown_gemini_model_object')
     print(f"FAKE STREAMING (Gemini): Prep for '{request_obj.model}' (API model string: '{model_for_api_call}', client obj: '{model_name_for_log}')")
     
-    api_call_task = asyncio.create_task(
-        gemini_client_instance.aio.models.generate_content(
-            model=model_for_api_call, 
-            contents=prompt_for_api_call, 
-            config=gen_config_dict_for_api_call # Pass the dictionary directly
-        )
-    )
-
-    outer_keep_alive_interval = app_config.FAKE_STREAMING_INTERVAL_SECONDS
-    if outer_keep_alive_interval > 0:
-        while not api_call_task.done():
-            keep_alive_data = {"id": "chatcmpl-keepalive", "object": "chat.completion.chunk", "created": int(time.time()), "model": request_obj.model, "choices": [{"delta": {"content": ""}, "index": 0, "finish_reason": None}]}
-            yield f"data: {json.dumps(keep_alive_data)}\n\n"
-            await asyncio.sleep(outer_keep_alive_interval)
-    
+    # LiveResponse sends idle comments, including while this non-streaming call waits.
     try:
-        raw_gemini_response = await api_call_task 
+        raw_gemini_response = await gemini_client_instance.aio.models.generate_content(
+            model=model_for_api_call, contents=prompt_for_api_call, config=gen_config_dict_for_api_call
+        )
         gemini_usage(raw_gemini_response)
         openai_response_dict = convert_to_openai_format(raw_gemini_response, request_obj.model)
         
@@ -342,6 +335,8 @@ async def gemini_fake_stream_generator(
             yield chunk_sse
 
     except Exception as e_outer_gemini:
+        if relay.disconnected(e_outer_gemini):
+            raise
         err_msg_detail = f"Error in gemini_fake_stream_generator (model: '{request_obj.model}'): {type(e_outer_gemini).__name__} - {str(e_outer_gemini)}"
         print(f"ERROR: {err_msg_detail}")
         sse_err_msg_display = str(e_outer_gemini)
@@ -370,16 +365,8 @@ async def openai_fake_stream_generator(
         params_for_call['stream'] = False 
         return await openai_client.chat.completions.create(**params_for_call, extra_body=openai_extra_body)
 
-    api_call_task = asyncio.create_task(_openai_api_call_task())
-    outer_keep_alive_interval = app_config.FAKE_STREAMING_INTERVAL_SECONDS
-    if outer_keep_alive_interval > 0:
-        while not api_call_task.done():
-            keep_alive_data = {"id": "chatcmpl-keepalive", "object": "chat.completion.chunk", "created": int(time.time()), "model": request_obj.model, "choices": [{"delta": {"content": ""}, "index": 0, "finish_reason": None}]}
-            yield f"data: {json.dumps(keep_alive_data)}\n\n"
-            await asyncio.sleep(outer_keep_alive_interval)
-
     try:
-        raw_response_obj = await api_call_task 
+        raw_response_obj = await _openai_api_call_task()
         openai_response_dict = raw_response_obj.model_dump(exclude_unset=True, exclude_none=True)
         openai_usage(openai_response_dict)
 
@@ -416,6 +403,8 @@ async def openai_fake_stream_generator(
             yield chunk_sse
             
     except Exception as e_outer: 
+        if relay.disconnected(e_outer):
+            raise
         err_msg_detail = f"Error in openai_fake_stream_generator (model: '{request_obj.model}'): {type(e_outer).__name__} - {str(e_outer)}"
         print(f"ERROR: {err_msg_detail}")
         sse_err_msg_display = str(e_outer)
@@ -499,20 +488,36 @@ async def execute_gemini_call(
                 stream_gen_obj, first_chunk = await open_stream(gen_config_dict)
 
             async def _gemini_real_stream_generator_inner():
+                finished = False
                 try:
                     if first_chunk is None:
-                        raise ValueError("Gemini returned an empty stream")
+                        raise relay.IncompleteStream("Gemini returned an empty stream")
                     chunk = first_chunk
                     while chunk is not None:
                         gemini_usage(chunk)
-                        yield convert_chunk_to_openai(chunk, request_obj.model, response_id_for_stream, text_tool=text_tool)
+                        event = convert_chunk_to_openai(chunk, request_obj.model, response_id_for_stream, text_tool=text_tool)
+                        finished = finished or bool(chunk.candidates and chunk.candidates[0].finish_reason)
+                        yield event
                         if text_tool and text_tool.finished:
                             break
                         chunk = await anext(stream_gen_obj, None)
-                    if text_tool and not text_tool.finished:
-                        raise ValueError(f"Gemini stream ended before finish_reason for {name}")
+                    if not finished:
+                        raise relay.IncompleteStream("Gemini stream ended before finish_reason")
                     yield "data: [DONE]\n\n"
                 except Exception as e_stream_call:
+                    if relay.disconnected(e_stream_call):
+                        if finished:
+                            yield "data: [DONE]\n\n"
+                            return
+                        if text_tool and not text_tool.closed and any(s.strip() for s in text_tool.fragments):
+                            # Only close the JSON string we opened. Never invent missing text.
+                            tail = {"id": response_id_for_stream, "model": request_obj.model,
+                                    "object": "chat.completion.chunk", "created": int(time.time()),
+                                    "choices": [{"index": 0, "finish_reason": None, "delta": {
+                                        "tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}}]}
+                            yield f"data: {json.dumps(tail)}\n\n"
+                        if not isinstance(e_stream_call, relay.IncompleteStream):
+                            raise
                     err_msg_detail_stream = f"Streaming Error (Gemini API, model string: '{model_to_call}'): {type(e_stream_call).__name__} - {str(e_stream_call)}"
                     print(f"ERROR: {err_msg_detail_stream}")
                     s_err = str(e_stream_call); s_err = s_err[:1024]+"..." if len(s_err)>1024 else s_err

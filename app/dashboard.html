@@ -51,6 +51,7 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 <div id="logs"></div><button id="more" hidden>查看更多</button></section>
 <details><summary id="storage"></summary>
 <p>第 1 轮包含首次调用。轮内换 Key 只增加尝试次数。倒计时对应本次冷却，若其他请求延长了冷却，以下次刷新为准。出字后 429 表示同一条流已返回正文或工具参数，随后收到限流错误。不会自动重发已开始输出的请求。</p>
+<p>首字前断连会尝试重连。断连恢复表示重试后正常完成。出字后断连会保留已收到的部分，不会自动重发。断连次数和 429 分别统计。心跳不计入首字或 Token。</p>
 <p>每次已通过验证的聊天请求计一局。胜率 = 收到正文或工具参数且正常结束的局数 ÷ 已结束局数。取消不计胜负，截断、空回复和报错均记为未胜。</p>
 <p>首字从中转接收请求算起，包含等待和重试，排除思考、心跳和反截断工具的空开头。平均首字只统计有输出的请求。耗时到中转发完响应为止。平均和累计耗时不含取消。</p>
 <p>尝试和等待统计中转对 Express 的 Key 调用和退避时间。橙色圆点标记遇到过 429 的请求。总 Token 按上游回报累计，可能含思考，未回报显示为 —。统计不含聊天正文。</p>
@@ -63,7 +64,7 @@ const mean=(rows,k)=>{let v=rows.map(r=>r[k]).filter(n=>n!=null);return v.length
 const sum=(rows,k)=>rows.reduce((a,r)=>a+(r[k]||0),0), won=r=>r.status==="ok", counted=r=>r.status!=="cancelled";
 const rate=rows=>rows.length?+(100*rows.filter(won).length/rows.length).toFixed(1)+"%":"—";
 const hit=r=>r.limits>0||r.status==="429", name=m=>m.replace(/^\[(EXPRESS|PAY)\]\s*/,""), time=t=>new Date(t).toTimeString().slice(0,8);
-const status=r=>({ok:"成功",error:"异常",length:"长度截断",empty:"空回复",blocked:"拦截",cancelled:"已取消",429:"限流 429",stream_429:"出字后 429"})[r.status]||r.status;
+const status=r=>({ok:r.disconnects?"断连恢复":"成功",disconnect:"首字前断连",stream_disconnect:"出字后断连",error:"异常",length:"长度截断",empty:"空回复",blocked:"拦截",cancelled:"已取消",429:"限流 429",stream_429:"出字后 429"})[r.status]||r.status;
 function add(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
 let password="",data,rows=[],limit=10,index=-1,timer,controller,ticker,synced=0;
 function renderActive(){
@@ -79,7 +80,7 @@ function renderActive(){
    const phase=add(box,"div",null,"row between phase");
    let clock,bar;
    if(waiting){
-     const why=r.wait_code===429?"429 限流":"上游繁忙";
+     const why=r.wait_code===502?"上游断连":r.wait_code===429?"429 限流":"上游繁忙";
      add(phase,"span",why+" · 距第 "+r.next_round+" 轮"+(r.attempts?"重试":"开始"));
      clock=add(phase,"b");bar=add(add(box,"div",null,"track"),"div");
    }else{
@@ -92,7 +93,7 @@ function renderActive(){
        clock.textContent=left>0?(Math.ceil(left/100)/10).toFixed(1)+" 秒":"正在确认";
        bar.style.width=100*Math.min(1,left/Math.max(1,r.delay_ms))+"%";
      }
-     note.textContent="已用 "+Math.floor((r.elapsed+age)/1000)+" 秒 · 已尝试 "+r.attempts+" 次 · 429 × "+r.limits;
+     note.textContent="已用 "+Math.floor((r.elapsed+age)/1000)+" 秒 · 已尝试 "+r.attempts+" 次 · 429 × "+r.limits+(r.disconnects?" · 断连 × "+r.disconnects:"");
    });
  }
  const tick=()=>{const age=performance.now()-synced;for(const update of clocks)update(age)};
@@ -124,7 +125,8 @@ function render(){
    add(box,"small",group.filter(won).length+" / "+group.length+" 胜　首字 "+sec(mean(group,"first"))+"　429 × "+group.filter(hit).length);
  }
  if(!played.length)add($("models"),"p","暂无已完成的请求","blank");
- $("summary").textContent=rows.length+" 条 · 取消 "+(rows.length-played.length)+" 条";
+ const drops=played.filter(r=>r.disconnects>0||r.status==="disconnect");
+ $("summary").textContent=rows.length+" 条 · 取消 "+(rows.length-played.length)+" 条"+(drops.length?" · 断连后成功 "+drops.filter(won).length+" / "+drops.length:"");
  $("storage").textContent="统计口径 · "+(data.persistent?"本地保存":"仅内存")+" · 最近 "+data.limit+" 条";
  draw();table();
 }
@@ -138,6 +140,7 @@ function table(){
    [sec(r.first),sec(r.elapsed),fmt(r.tokens),r.attempts,sec(r.wait)].forEach((v,i)=>{
      const cell=add(line,"span",v,i===3&&hit(r)?"limited":"");cell.dataset.title=["首字","耗时","Token","尝试","等待"][i];
      if(i===3&&r.limits)add(cell,"small","429×"+r.limits,"limited")
+     if(i===3&&r.disconnects)add(cell,"small","断连×"+r.disconnects)
    })
  }
  if(!rows.length)add($("logs"),"p","用酒馆发送一条消息后，请求记录会出现在这里。","blank");

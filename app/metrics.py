@@ -33,7 +33,10 @@ class History:
                         self.writes += 1
                         try:
                             row = json.loads(line)
-                            if isinstance(row, dict) and set(row) == Record.fields:
+                            if not isinstance(row, dict):
+                                continue
+                            row.setdefault("disconnects", 0)
+                            if set(row) == Record.fields:
                                 self.rows.append(row)
                         except ValueError:
                             continue
@@ -68,7 +71,7 @@ class History:
 
 
 class Record:
-    fields = {"time", "model", "status", "first", "elapsed", "tokens", "limits", "attempts", "wait"}
+    fields = {"time", "model", "status", "first", "elapsed", "tokens", "limits", "attempts", "wait", "disconnects"}
 
     def __init__(self):
         self.start = time.monotonic()
@@ -76,7 +79,7 @@ class Record:
         self.time = int(time.time() * 1000)
         self.model = None
         self.first = self.tokens = self.reason = None
-        self.limits = self.attempts = 0
+        self.limits = self.attempts = self.disconnects = 0
         self.waited = 0
         self.wait_start = None
         self.round = 0
@@ -99,7 +102,8 @@ class Record:
         wait = self.waited + (now - self.wait_start if waiting else 0)
         row = dict(time=self.time, model=self.model, status=status or ("waiting" if waiting else "active"),
                     first=self.first, elapsed=round((now - self.start) * 1000), tokens=self.tokens,
-                    limits=self.limits, attempts=self.attempts, wait=round(wait * 1000))
+                    limits=self.limits, attempts=self.attempts, wait=round(wait * 1000),
+                    disconnects=self.disconnects)
         # Keep the persisted history schema compatible with earlier versions.
         if status is None and self.round_limit:
             row.update(round=self.round, round_limit=self.round_limit, next_round=self.next_round,
@@ -115,11 +119,15 @@ class Record:
 
     def observe(self, body):
         # Both streaming adapters emit exactly one complete SSE event per yield.
-        if not body or body == b"data: [DONE]\n\n":
+        if not body or body.startswith(b":") or body == b"data: [DONE]\n\n":
             return
         if self.first is not None and b'"finish_reason": null' in body and b'"usage"' not in body:
             return
         payload = json.loads(body[5:] if body.startswith(b"data:") else body)
+        if payload.get("interrupted") == "upstream_disconnect":
+            self.reason = "stream_disconnect"
+            self.disconnects += 1
+            return
         error = payload.get("error")
         if error:
             if isinstance(error, dict) and (str(error.get("code")) == "429"
@@ -127,6 +135,10 @@ class Record:
                 if self.reason != "rate_limit":
                     self.limits += 1
                 self.reason = "rate_limit"
+            elif isinstance(error, dict) and error.get("type") == "upstream_disconnect":
+                self.reason = "disconnect"
+            elif isinstance(error, dict) and error.get("type") == "content_filter":
+                self.reason = "content_filter"
             else:
                 self.reason = "error"
             return
@@ -162,6 +174,10 @@ class Record:
         # The Tavern reader may disconnect immediately after receiving an SSE error.
         if self.reason == "rate_limit":
             return "stream_429" if self.first is not None else "429"
+        if self.reason in ("stream_disconnect", "disconnect"):
+            return self.reason
+        if code == 502:
+            return "disconnect"
         if code == 499 or not complete:
             return "cancelled"
         if code >= 400:

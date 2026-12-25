@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+import aiohttp
 from google.genai import errors, types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
@@ -168,6 +169,163 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             await self.chat()
         row, = self.history.rows
         self.assertEqual((row["status"], row["limits"]), ("length", 1))
+
+    async def test_network_then_success_shares_budget_with_rate_limit(self):
+        first = client_for(event({"text": "uncommitted", "thought": True}), aiohttp.ServerDisconnectedError())
+        self.build.side_effect = [first, limited(), client_for(event({"text": "recovered"}, "STOP"))]
+        with patch.object(chat_api, "backoff", return_value=0.025), patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005):
+            response = await self.chat()
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["attempts"], row["limits"], row["disconnects"]), ("ok", 3, 1, 1))
+        self.assertGreaterEqual(row["first"], 40)
+        self.assertIn(": keep-alive\n\n", response.text)
+        self.assertNotIn("uncommitted", response.text)
+        self.assertEqual(response.text.count("recovered"), 1)
+        self.assertEqual(response.text.count("[DONE]"), 1)
+        first.close.assert_called_once()
+
+    async def test_network_retry_exhaustion(self):
+        self.build.side_effect = aiohttp.ServerDisconnectedError()
+        with patch.object(chat_api, "backoff", return_value=0.01):
+            response = await self.chat()
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["error"]["type"], "upstream_disconnect")
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["first"], row["disconnects"]), ("disconnect", None, 3))
+        self.assertEqual(self.build.await_count, 3)
+
+    async def test_exhausted_after_heartbeat_is_one_sse_error(self):
+        for index, (exc, code, status) in enumerate([
+            (limited(), 429, "429"),
+            (aiohttp.ServerDisconnectedError(), 502, "disconnect"),
+        ]):
+            self.build.side_effect = exc
+            with patch.object(chat_api, "backoff", return_value=0.04), patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.01):
+                response = await self.chat(model=f"gemini-4-test-{index}")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(": keep-alive", response.text)
+            self.assertEqual(response.text.count("[DONE]"), 1)
+            error, = [json.loads(line[6:])["error"] for line in response.text.splitlines() if line.startswith("data: {")]
+            self.assertEqual(error["code"], code)
+            row = self.history.rows[-1]
+            self.assertEqual(row["status"], status)
+            self.assertEqual(row["limits"] + row["disconnects"], 3)
+            self.assertIsNone(row["first"])
+
+    async def test_explicit_block_is_not_a_disconnect(self):
+        self.build.return_value = client_for({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}})
+        await self.chat()
+        self.assertEqual(self.build.await_count, 1)
+        self.assertEqual(self.history.rows[-1]["status"], "blocked")
+
+    async def test_fake_stream_disconnect_can_recover(self):
+        first = client_for(event({"text":"unused"}))
+        first.aio.models.generate_content.side_effect = aiohttp.ClientPayloadError("incomplete")
+        self.build.side_effect = [first, client_for(event({"text":"ok"}, "STOP", 15))]
+        with patch.object(config, "FAKE_STREAMING_ENABLED", True), patch.object(chat_api, "backoff", return_value=0.01):
+            await self.chat()
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["disconnects"], row["attempts"]), ("ok", 1, 2))
+
+    async def test_network_after_output_ends_once_without_error_or_replay(self):
+        error = aiohttp.ClientPayloadError(
+            "Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>")
+        self.build.return_value = client_for(event({"text":"first "}), event({"text":"second"}), error)
+        response = await self.chat()
+        self.assertEqual(self.build.await_count, 1)
+        self.assertNotIn('"error"', response.text)
+        self.assertTrue(response.text.endswith("data: [DONE]\n\n"))
+        chunks = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: {")]
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content","") for c in chunks), "first second")
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
+        self.assertEqual(chunks[-1]["interrupted"], "upstream_disconnect")
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["limits"], row["disconnects"]), ("stream_disconnect", 0, 1))
+
+    async def test_tavern_no_duplicate_header_and_closed_partial_json(self):
+        name = "corridor_submit_story"
+        start = event({"functionCall": {"name": name, "willContinue": True}})
+        value = '未完"内容\n🌸'
+        part = event({"functionCall": {"partialArgs": [
+            {"jsonPath": "$.content", "stringValue": value, "willContinue": True}], "willContinue": True}})
+        self.build.side_effect = [
+            client_for(start, aiohttp.ClientPayloadError("incomplete")),
+            client_for(start, part, aiohttp.ServerDisconnectedError()),
+        ]
+        with patch.object(chat_api, "backoff", return_value=0.01):
+            response = await self.chat(tools=[{"type": "function", "function": {"name": name,
+                "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}],
+                tool_choice={"type":"function", "function":{"name": name}})
+        calls = [call for s in response.text.splitlines() if s.startswith("data: {")
+                 for call in json.loads(s[6:])["choices"][0]["delta"].get("tool_calls", [])]
+        self.assertEqual(sum("id" in call for call in calls), 1)
+        self.assertEqual(json.loads("".join(c["function"]["arguments"] for c in calls)), {"content": value})
+        self.assertEqual(self.build.await_count, 2)
+        self.assertEqual(self.history.rows[-1]["disconnects"], 2)
+        self.assertEqual(self.history.rows[-1]["status"], "stream_disconnect")
+
+    async def test_clean_eof_is_not_success(self):
+        self.build.side_effect = [client_for(event({"text":"thinking", "thought": True})),
+                                  client_for(event({"text":"partial"}))]
+        with patch.object(chat_api, "backoff", return_value=0.01):
+            response = await self.chat()
+        self.assertEqual(self.build.await_count, 2)
+        self.assertIn("partial", response.text)
+        self.assertNotIn("thinking", response.text)
+        self.assertEqual(self.history.rows[-1]["status"], "stream_disconnect")
+
+    async def test_nonstream_reconnect_and_bad_request(self):
+        self.build.side_effect = [httpx.RemoteProtocolError("peer closed"), client_for(event({"text":"ok"}, "STOP")),
+                                  ValueError("400 INVALID_ARGUMENT")]
+        with patch.object(chat_api, "backoff", return_value=0.01):
+            response = await self.chat(stream=False)
+            self.assertEqual(response.json()["choices"][0]["message"]["content"], "ok")
+            await self.chat(stream=False)
+        self.assertEqual(self.build.await_count, 3)
+        self.assertEqual([r["disconnects"] for r in self.history.rows], [1, 0])
+
+    async def test_heartbeat_before_first_and_midstream(self):
+        client = client_for(event({"text":"sample"}))
+        async def generate(**_):
+            async def chunks():
+                await asyncio.sleep(0.05)
+                yield types.GenerateContentResponse.model_validate(event({"text":"first"}))
+                await asyncio.sleep(0.05)
+                yield types.GenerateContentResponse.model_validate(event({"text":"last"}, "STOP", 8))
+            return chunks()
+        client.aio.models.generate_content_stream = generate
+        self.build.return_value = client
+        with patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.01):
+            response = await self.chat()
+        before, after = response.text.split('"first"')
+        self.assertIn(": keep-alive\n\n", before)
+        self.assertIn(": keep-alive\n\n", after)
+        row, = self.history.rows
+        self.assertGreaterEqual(row["first"], 40)
+        self.assertEqual((row["tokens"], row["status"]), (8, "ok"))
+
+    async def test_stop_during_wait_does_not_replay(self):
+        self.build.side_effect = aiohttp.ServerDisconnectedError()
+        stop = asyncio.Event()
+        body = json.dumps({"model":"[EXPRESS] gemini-4-carbon","messages":[{"role":"user","content":"hi"}],
+                           "stream":True}).encode()
+        async def receive():
+            nonlocal body
+            if body:
+                message, body = body, None
+                return {"type":"http.request", "body":message, "more_body":False}
+            await stop.wait()
+            return {"type":"http.disconnect"}
+        async def send(event):
+            if event.get("body", b"").startswith(b":"):
+                stop.set()
+        scope = {"type":"http", "method":"POST", "path":"/v1/chat/completions","query_string":b"",
+                 "headers":[(b"authorization", b"Bearer test-secret"),(b"content-type", b"application/json")]}
+        with patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.02):
+            await asyncio.wait_for(app(scope, receive, send), 2)
+        self.assertEqual(self.build.await_count, 1)
+        self.assertEqual(self.history.rows[-1]["status"], "cancelled")
+        self.assertFalse(self.history.active)
 
     async def test_retry_after_and_model_isolation(self):
         self.build.side_effect = [limited("90"), client_for(event({"text": "ok"}, "STOP", 18))]

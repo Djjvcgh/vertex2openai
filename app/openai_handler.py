@@ -12,6 +12,7 @@ import openai
 
 from models import OpenAIRequest
 from metrics import openai_usage
+import relay
 from config import VERTEX_REASONING_TAG
 import config as app_config
 from api_helpers import (
@@ -385,6 +386,8 @@ class OpenAIDirectHandler:
             yield "data: [DONE]\n\n"
             
         except Exception as stream_error:
+            if relay.disconnected(stream_error):
+                raise
             error_msg = str(stream_error)
             if len(error_msg) > 1024:
                 error_msg = error_msg[:1024] + "..."
@@ -443,6 +446,8 @@ class OpenAIDirectHandler:
             return JSONResponse(content=response_dict)
             
         except Exception as e:
+            if relay.disconnected(e):
+                raise
             error_msg = f"Error calling OpenAI client for {request.model}: {str(e)}"
             print(f"ERROR: {error_msg}")
             return JSONResponse(
@@ -498,6 +503,8 @@ class OpenAIDirectHandler:
                     client, openai_params, openai_extra_body, request
                 )
         except Exception as e:
+            if relay.disconnected(e):
+                raise
             error_msg = f"Error in process_request for {request.model}: {e}"
             print(f"ERROR: {error_msg}")
             return JSONResponse(status_code=500, content=create_openai_error_response(500, error_msg, "server_error"))
