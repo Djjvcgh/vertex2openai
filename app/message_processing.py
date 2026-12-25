@@ -8,7 +8,11 @@ from typing import List, Dict, Any, Tuple
 import config as app_config
 
 from google.genai import types
+from diagnostics import ToolError, ContentBlocked
 from models import OpenAIMessage, ContentPartText, ContentPartImage
+
+FILTER_REASONS = {"SAFETY", "BLOCKLIST", "SPII", "RECITATION", "PROHIBITED_CONTENT", "IMAGE_SAFETY"}
+TOOL_ERRORS = {"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}
 
 SUPPORTED_ROLES = ["user", "model", "function"] # Added "function" for Gemini
 
@@ -672,9 +676,10 @@ def process_gemini_response_to_openai_dict(gemini_response_obj: Any, request_mod
 
                 if raw_finish_reason_str == "STOP": openai_finish_reason = "stop"
                 elif raw_finish_reason_str == "MAX_TOKENS": openai_finish_reason = "length"
-                elif raw_finish_reason_str == "SAFETY": openai_finish_reason = "content_filter"
+                elif raw_finish_reason_str in FILTER_REASONS: openai_finish_reason = "content_filter"
+                elif raw_finish_reason_str in TOOL_ERRORS:
+                    raise ToolError(raw_finish_reason_str)
                 elif raw_finish_reason_str in ["TOOL_CODE", "FUNCTION_CALL"]: openai_finish_reason = "tool_calls"
-                # Other reasons like RECITATION, OTHER map to "stop" or a more specific OpenAI reason if available.
             
             function_call_detected = False
             if hasattr(candidate, 'content') and hasattr(candidate.content, 'parts') and candidate.content.parts:
@@ -770,9 +775,9 @@ class ContentToolStream:
     def feed(self, part, response_id: str) -> Dict[str, Any]:
         fc = part.function_call
         if self.closed:
-            raise ValueError(f"Gemini returned multiple calls to {self.name}, expected one")
+            raise ToolError(f"Gemini returned multiple calls to {self.name}, expected one")
         if fc.name and fc.name != self.name:
-            raise ValueError(f"Gemini returned an unexpected tool instead of {self.name}")
+            raise ToolError(f"Gemini returned an unexpected tool instead of {self.name}")
 
         delta = {"index": 0, "function": {}}
         arguments = ""
@@ -787,24 +792,24 @@ class ContentToolStream:
         # Vertex can send name-only, value-only, field-end and empty call-end parts.
         for field in fc.partial_args or []:
             if field.json_path != "$.content":
-                raise ValueError("Unexpected field in Gemini text tool response")
+                raise ToolError("Unexpected field in Gemini text tool response")
             if field.string_value is not None:
                 self.fragments.append(field.string_value)
                 arguments += json.dumps(field.string_value, ensure_ascii=False)[1:-1]
             elif field.will_continue or not self.fragments:
-                raise ValueError("Missing string in Gemini text tool response")
+                raise ToolError("Missing string in Gemini text tool response")
 
         # Some responses contain a complete argument snapshot instead of deltas.
         if fc.args:
             value = fc.args.get("content")
             previous = "".join(self.fragments)
             if not isinstance(value, str) or not value.startswith(previous):
-                raise ValueError("Invalid or conflicting Gemini text tool arguments")
+                raise ToolError("Invalid or conflicting Gemini text tool arguments")
             arguments += json.dumps(value[len(previous):], ensure_ascii=False)[1:-1]
             self.fragments = [value]
         if not fc.will_continue:
             if not any(self.fragments):
-                raise ValueError(f"Gemini returned empty content for {self.name}")
+                raise ToolError(f"Gemini returned empty content for {self.name}")
             arguments += '"}'
             self.closed = True
         delta["function"]["arguments"] = arguments
@@ -819,7 +824,7 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
 
     block_reason = getattr(getattr(chunk, "prompt_feedback", None), "block_reason", None)
     if block_reason:
-        raise ValueError(f"Gemini blocked the prompt: {block_reason}")
+        raise ContentBlocked(f"Gemini blocked the prompt: {block_reason}")
 
     if hasattr(chunk, 'candidates') and chunk.candidates:
         candidate = chunk.candidates[0] # Process first candidate for streaming
@@ -830,7 +835,9 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
 
             if raw_gemini_finish_reason_str == "STOP": openai_finish_reason = "stop"
             elif raw_gemini_finish_reason_str == "MAX_TOKENS": openai_finish_reason = "length"
-            elif raw_gemini_finish_reason_str in {"SAFETY", "BLOCKLIST", "SPII", "RECITATION", "PROHIBITED_CONTENT", "IMAGE_SAFETY"}: openai_finish_reason = "content_filter"
+            elif raw_gemini_finish_reason_str in FILTER_REASONS: openai_finish_reason = "content_filter"
+            elif raw_gemini_finish_reason_str in TOOL_ERRORS:
+                raise ToolError(raw_gemini_finish_reason_str)
             elif raw_gemini_finish_reason_str in ["TOOL_CODE", "FUNCTION_CALL"]: openai_finish_reason = "tool_calls"
             elif raw_gemini_finish_reason_str != "FINISH_REASON_UNSPECIFIED":
                 raise ValueError(f"Gemini stopped generation: {raw_gemini_finish_reason_str}")
@@ -890,7 +897,7 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
     if text_tool is not None and openai_finish_reason:
         if openai_finish_reason in ("stop", "tool_calls"):
             if not text_tool.closed:
-                raise ValueError(f"Gemini stopped without completing {text_tool.name}")
+                raise ToolError(f"Gemini stopped without completing {text_tool.name}")
             openai_finish_reason = "tool_calls"
         text_tool.finished = True
 

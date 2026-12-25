@@ -12,7 +12,7 @@ from openai import AsyncOpenAI
 
 from models import OpenAIRequest, OpenAIMessage
 from message_processing import (
-    ContentToolStream,
+    ContentToolStream, FILTER_REASONS, TOOL_ERRORS,
     convert_to_openai_format,
     convert_chunk_to_openai,
     extract_reasoning_by_tags,
@@ -21,7 +21,7 @@ from message_processing import (
 import config as app_config
 from config import VERTEX_REASONING_TAG
 from metrics import gemini_usage, openai_usage
-from limits import is_limited
+from diagnostics import ContentBlocked, ToolError, classify, create_openai_error_response, failure, http_code
 import relay
 
 class StreamingReasoningProcessor:
@@ -107,19 +107,13 @@ class StreamingReasoningProcessor:
         self.tag_buffer, self.reasoning_buffer = "", ""
         return remaining_content, remaining_reasoning
 
-def create_openai_error_response(status_code: int, message: str, error_type: str) -> Dict[str, Any]:
-    return {"error": {"message": message, "type": error_type, "code": status_code, "param": None}}
-
-
-def stream_error_response(exc: Exception, message: str) -> Dict[str, Any]:
-    # Headers have already been sent. Preserve rate limits in the SSE error event.
+def stream_error_response(exc: Exception) -> Dict[str, Any]:
     if isinstance(exc, relay.IncompleteStream):
-        return create_openai_error_response(502, message, "upstream_disconnect")
-    if is_limited(exc):
-        return create_openai_error_response(429, "上游流式请求遇到限流 (429 RESOURCE_EXHAUSTED)。", "rate_limit_error")
-    if str(exc).startswith(("Gemini blocked the prompt:", "Response blocked by Gemini safety filter:")):
-        return create_openai_error_response(400, message, "content_filter")
-    return create_openai_error_response(500, message, "server_error")
+        return create_openai_error_response(502, str(exc), "upstream_disconnect")
+    payload = failure(classify(exc))
+    if isinstance(exc, ToolError) and str(exc) in TOOL_ERRORS:
+        payload["error"]["message"] += f" ({exc})"
+    return payload
 
 
 def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
@@ -327,7 +321,7 @@ async def gemini_fake_stream_generator(
             if hasattr(raw_gemini_response.prompt_feedback, 'block_reason_message') and \
                raw_gemini_response.prompt_feedback.block_reason_message:
                 block_message += f" (Message: {raw_gemini_response.prompt_feedback.block_reason_message})"
-            raise ValueError(block_message)
+            raise ContentBlocked(block_message)
 
         async for chunk_sse in _chunk_openai_response_dict_for_sse(
             openai_response_dict=openai_response_dict
@@ -339,9 +333,7 @@ async def gemini_fake_stream_generator(
             raise
         err_msg_detail = f"Error in gemini_fake_stream_generator (model: '{request_obj.model}'): {type(e_outer_gemini).__name__} - {str(e_outer_gemini)}"
         print(f"ERROR: {err_msg_detail}")
-        sse_err_msg_display = str(e_outer_gemini)
-        if len(sse_err_msg_display) > 512: sse_err_msg_display = sse_err_msg_display[:512] + "..."
-        err_resp_sse = stream_error_response(e_outer_gemini, sse_err_msg_display)
+        err_resp_sse = stream_error_response(e_outer_gemini)
         json_payload_error = json.dumps(err_resp_sse)
         if not is_auto_attempt:
             yield f"data: {json_payload_error}\n\n"
@@ -407,9 +399,7 @@ async def openai_fake_stream_generator(
             raise
         err_msg_detail = f"Error in openai_fake_stream_generator (model: '{request_obj.model}'): {type(e_outer).__name__} - {str(e_outer)}"
         print(f"ERROR: {err_msg_detail}")
-        sse_err_msg_display = str(e_outer)
-        if len(sse_err_msg_display) > 512: sse_err_msg_display = sse_err_msg_display[:512] + "..."
-        err_resp_sse = stream_error_response(e_outer, sse_err_msg_display)
+        err_resp_sse = stream_error_response(e_outer)
         json_payload_error = json.dumps(err_resp_sse)
         if not is_auto_attempt:
             yield f"data: {json_payload_error}\n\n"
@@ -482,7 +472,7 @@ async def execute_gemini_call(
             except Exception as exc:
                 # Only retry an explicit rejection of the preview option before any output.
                 message = str(exc).lower().replace("_", "").replace(" ", "")
-                if not text_tool or "400" not in message or "streamfunctioncallarguments" not in message:
+                if not text_tool or http_code(exc) != 400 or "streamfunctioncallarguments" not in message:
                     raise
                 print("INFO: Vertex rejected streaming tool arguments, requesting complete arguments.")
                 stream_gen_obj, first_chunk = await open_stream(gen_config_dict)
@@ -520,8 +510,7 @@ async def execute_gemini_call(
                             raise
                     err_msg_detail_stream = f"Streaming Error (Gemini API, model string: '{model_to_call}'): {type(e_stream_call).__name__} - {str(e_stream_call)}"
                     print(f"ERROR: {err_msg_detail_stream}")
-                    s_err = str(e_stream_call); s_err = s_err[:1024]+"..." if len(s_err)>1024 else s_err
-                    err_resp = stream_error_response(e_stream_call, s_err)
+                    err_resp = stream_error_response(e_stream_call)
                     j_err = json.dumps(err_resp)
                     # The HTTP response has already begun. End the SSE stream cleanly.
                     yield f"data: {j_err}\n\n"
@@ -544,9 +533,15 @@ async def execute_gemini_call(
             if hasattr(response_obj_call.prompt_feedback,'block_reason_message') and \
                response_obj_call.prompt_feedback.block_reason_message: 
                 block_msg+=f" ({response_obj_call.prompt_feedback.block_reason_message})"
-            raise ValueError(block_msg)
+            raise ContentBlocked(block_msg)
         
         if not is_gemini_response_valid(response_obj_call):
+            for candidate in getattr(response_obj_call, "candidates", None) or []:
+                reason = getattr(candidate.finish_reason, "name", None)
+                if reason in FILTER_REASONS:
+                    raise ContentBlocked(reason)
+                if reason in TOOL_ERRORS:
+                    raise ToolError(reason)
             error_details = f"Invalid non-streaming Gemini response for model string '{model_to_call}'. "
             if hasattr(response_obj_call, 'candidates'):
                 error_details += f"Candidates: {len(response_obj_call.candidates) if response_obj_call.candidates else 0}. "

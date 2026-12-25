@@ -12,11 +12,11 @@ import openai
 
 from models import OpenAIRequest
 from metrics import openai_usage
+from diagnostics import error_status, failure, failure_response
 import relay
 from config import VERTEX_REASONING_TAG
 import config as app_config
 from api_helpers import (
-    create_openai_error_response,
     stream_error_response,
     openai_fake_stream_generator,
     StreamingReasoningProcessor
@@ -274,6 +274,11 @@ class OpenAIDirectHandler:
                 chunk_count += 1
                 try:
                     chunk_as_dict = chunk.model_dump(exclude_unset=True, exclude_none=True)
+                    if chunk_as_dict.get("error"):
+                        error = failure(error_status(chunk_as_dict["error"]))
+                        yield f"data: {json.dumps(error)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
                     openai_usage(chunk_as_dict)
                     
                     choices = chunk_as_dict.get('choices')
@@ -336,9 +341,7 @@ class OpenAIDirectHandler:
                 except Exception as chunk_error:
                     error_msg = f"Error processing OpenAI chunk for {request.model}: {str(chunk_error)}"
                     print(f"ERROR: {error_msg}")
-                    if len(error_msg) > 1024:
-                        error_msg = error_msg[:1024] + "..."
-                    error_response = create_openai_error_response(500, error_msg, "server_error")
+                    error_response = stream_error_response(chunk_error)
                     yield f"data: {json.dumps(error_response)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -393,7 +396,7 @@ class OpenAIDirectHandler:
                 error_msg = error_msg[:1024] + "..."
             error_msg_full = f"Error during OpenAI streaming for {request.model}: {error_msg}"
             print(f"ERROR: {error_msg_full}")
-            error_response = stream_error_response(stream_error, error_msg_full)
+            error_response = stream_error_response(stream_error)
             yield f"data: {json.dumps(error_response)}\n\n"
             yield "data: [DONE]\n\n"
     
@@ -450,11 +453,8 @@ class OpenAIDirectHandler:
                 raise
             error_msg = f"Error calling OpenAI client for {request.model}: {str(e)}"
             print(f"ERROR: {error_msg}")
-            return JSONResponse(
-                status_code=500, 
-                content=create_openai_error_response(500, error_msg, "server_error")
-            )
-    
+            return failure_response(e)
+
     async def process_request(self, request: OpenAIRequest, base_model_name: str, is_express: bool = False, is_openai_search: bool = False):
         """Main entry point for processing OpenAI Direct mode requests."""
         print(f"INFO: Using OpenAI Direct Path for model: {request.model} (Express: {is_express})")
@@ -507,4 +507,4 @@ class OpenAIDirectHandler:
                 raise
             error_msg = f"Error in process_request for {request.model}: {e}"
             print(f"ERROR: {error_msg}")
-            return JSONResponse(status_code=500, content=create_openai_error_response(500, error_msg, "server_error"))
+            return failure_response(e)

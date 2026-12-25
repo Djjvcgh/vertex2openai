@@ -10,16 +10,6 @@ from email.utils import parsedate_to_datetime
 import config
 
 
-def is_limited(exc):
-    # An SSE error can have its own code inside a successful HTTP response.
-    code = getattr(exc, "code", None)
-    if not str(code).isdigit():
-        code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-    if code:
-        return str(code) == "429"
-    return bool(re.search(r"^429\b|\bHTTP(?:/\d\.\d)? 429\b|\bRESOURCE_EXHAUSTED\b", str(exc)))
-
-
 def retry_after(exc):
     headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
     value = headers.get("Retry-After") or headers.get("retry-after")

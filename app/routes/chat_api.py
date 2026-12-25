@@ -1,12 +1,11 @@
 import asyncio
-import json
 import math
 import random
 import time
 import anyio
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 # Google specific imports
@@ -24,7 +23,6 @@ from message_processing import (
 )
 from api_helpers import (
     create_generation_config,
-    create_openai_error_response,
     execute_gemini_call,
 )
 from openai_handler import OpenAIDirectHandler
@@ -32,7 +30,8 @@ from project_id_discovery import discover_project_id
 import config as app_config
 import metrics
 import relay
-from limits import backoff, cooldowns, is_limited, retry_after
+from limits import backoff, cooldowns, retry_after
+from diagnostics import create_openai_error_response, failure, failure_response, http_code
 
 router = APIRouter()
 
@@ -51,41 +50,13 @@ _REASONING_EFFORT_TO_LEVEL = {
     "high": "HIGH",
 }
 
-_TRANSIENT_MARKERS = (
-    "429",
-    "RESOURCE_EXHAUSTED",
-    "503",
-    "UNAVAILABLE",
-    "504",
-    "DEADLINE_EXCEEDED",
-)
-
-_RETRYABLE_MARKERS = _TRANSIENT_MARKERS + (
-    "401",
-    "UNAUTHENTICATED",
-    "403",
-    "PERMISSION_DENIED",
-)
-
 
 def _is_transient_express_error(exc: Exception) -> bool:
-    """Return True for rate-limit / temporary upstream errors worth retrying after backoff."""
-    if getattr(exc, "code", None):
-        return str(exc.code) in ("429", "503", "504")
-    msg = str(exc)
-    if "400" in msg and "INVALID_ARGUMENT" in msg:
-        return False
-    return any(marker in msg for marker in _TRANSIENT_MARKERS)
+    return http_code(exc) in (429, 503, 504)
 
 
 def _is_retryable_express_error(exc: Exception) -> bool:
-    """Return True when an Express request failure warrants failing over to the next key."""
-    if getattr(exc, "code", None):
-        return _is_transient_express_error(exc) or str(exc.code) in ("401", "403")
-    msg = str(exc)
-    if "400" in msg and "INVALID_ARGUMENT" in msg:
-        return False
-    return any(marker in msg for marker in _RETRYABLE_MARKERS)
+    return http_code(exc) in (401, 403, 429, 503, 504)
 
 
 async def _sleep_unless_disconnected(fastapi_request: Request, seconds: float) -> bool:
@@ -115,18 +86,10 @@ async def _close_client(client):
 
 def _limited_response(seconds, code=429):
     seconds = max(1, math.ceil(seconds))
-    if code == 502:
-        return JSONResponse(status_code=502, headers={"Retry-After": str(seconds)},
-                            content=create_openai_error_response(
-                                502, "首字前上游连接中断，重试未成功。请检查网络或代理。", "upstream_disconnect"))
-    reason = "暂时限流" if code == 429 else "暂时不可用"
-    return JSONResponse(
-        status_code=code, headers={"Retry-After": str(seconds)},
-        content=create_openai_error_response(
-            code, f"Vertex Express {code}：当前模型{reason}，建议 {seconds} 秒后重试。",
-            "rate_limit_error" if code == 429 else "server_error",
-        ),
-    )
+    # Only the relay's own transport failures use 502 in the cooldown table.
+    status = "disconnect" if code == 502 else str(code)
+    return JSONResponse(status_code=code, headers={"Retry-After": str(seconds)},
+                        content=failure(status, delay=seconds))
 
 
 def _get_ordered_express_keys(express_key_manager: Any) -> List[Tuple[int, str]]:
@@ -240,16 +203,7 @@ async def _invoke_gemini_request(
                     raise
                 await asyncio.sleep(1)
 
-        err_msg = f"All auto-mode attempts failed for model {request.model}. Last error: {last_err}"
-        if not request.stream and last_err:
-            return JSONResponse(status_code=500, content=create_openai_error_response(500, err_msg, "server_error"))
-        if request.stream:
-            async def final_auto_error_stream():
-                err_content = create_openai_error_response(500, err_msg, "server_error")
-                yield f"data: {json.dumps(err_content)}\n\n"
-                yield "data: [DONE]\n\n"
-            return StreamingResponse(final_auto_error_stream(), media_type="text/event-stream")
-        return JSONResponse(status_code=500, content=create_openai_error_response(500, "All auto-mode attempts failed without specific error.", "server_error"))
+        raise last_err or RuntimeError("All auto-mode attempts failed.")
 
     current_prompt_func = create_gemini_prompt
     call_config = gen_config_dict.copy()
@@ -399,7 +353,7 @@ async def _dispatch(fastapi_request, request, record):
         if is_express_model_request:
             ordered_keys = _get_ordered_express_keys(express_key_manager_instance)
             if not ordered_keys:
-                error_msg = f"Model '{request.model}' is an Express model and requires an Express API key, but none are configured."
+                error_msg = "未配置 Express API Key，请检查中转配置。"
                 print(f"ERROR: {error_msg}")
                 return JSONResponse(status_code=401, content=create_openai_error_response(401, error_msg, "authentication_error"))
 
@@ -466,7 +420,7 @@ async def _dispatch(fastapi_request, request, record):
                         if is_transient:
                             round_saw_transient = True
                             delay = max(backoff(round_idx), retry_after(e))
-                            code = 502 if network else (429 if is_limited(e) else 503)
+                            code = 502 if network else http_code(e)
                             cooldowns.pause(base_model_name, original_idx, delay, code)
                             if record and network:
                                 record.disconnects += 1
@@ -494,14 +448,14 @@ async def _dispatch(fastapi_request, request, record):
                 active_keys = [i for i, _ in ordered_keys if i not in unavailable]
                 delay, code = cooldowns.earliest(base_model_name, active_keys)
                 if last_error is not None and not delay:
-                    code = 502 if relay.disconnected(last_error) else (429 if is_limited(last_error) else 503)
+                    code = 502 if relay.disconnected(last_error) else http_code(last_error)
                 return _limited_response(delay, code)
             raise last_error if last_error else RuntimeError("All Express API keys failed.")
 
         print(f"INFO: Model '{request.model}' is an SA credential request for Gemini. Attempting SA credentials.")
         rotated_credentials, rotated_project_id = credential_manager_instance.get_credentials()
         if not (rotated_credentials and rotated_project_id):
-            error_msg = f"Model '{request.model}' requires SA credentials for Gemini, but none are available or loaded."
+            error_msg = "未加载服务账号凭据。仅使用 Express Key 时，请选择带 [EXPRESS] 前缀的模型。"
             print(f"ERROR: {error_msg}")
             return JSONResponse(status_code=401, content=create_openai_error_response(401, error_msg, "authentication_error"))
 
@@ -522,4 +476,4 @@ async def _dispatch(fastapi_request, request, record):
             raise
         error_msg = f"Unexpected error in chat_completions endpoint: {str(e)}"
         print(error_msg)
-        return JSONResponse(status_code=500, content=create_openai_error_response(500, error_msg, "server_error"))
+        return failure_response(e)

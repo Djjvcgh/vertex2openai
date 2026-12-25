@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse, JSONResponse
 
 from auth import get_api_key
+from diagnostics import GUIDE, error_status
 
 LIMIT = 200
 current = ContextVar("chat_stats", default=None)
@@ -79,6 +80,7 @@ class Record:
         self.time = int(time.time() * 1000)
         self.model = None
         self.first = self.tokens = self.reason = None
+        self.failure = None
         self.limits = self.attempts = self.disconnects = 0
         self.waited = 0
         self.wait_start = None
@@ -117,7 +119,7 @@ class Record:
         if type(value) is int and value > 0:
             self.tokens = max(self.tokens or 0, value)
 
-    def observe(self, body):
+    def observe(self, body, http_status=200):
         # Both streaming adapters emit exactly one complete SSE event per yield.
         if not body or body.startswith(b":") or body == b"data: [DONE]\n\n":
             return
@@ -130,17 +132,13 @@ class Record:
             return
         error = payload.get("error")
         if error:
-            if isinstance(error, dict) and (str(error.get("code")) == "429"
-                    or error.get("status") == "RESOURCE_EXHAUSTED" or error.get("type") == "rate_limit_error"):
-                if self.reason != "rate_limit":
+            self.failure = error_status(error)
+            if self.failure == "429":
+                if self.reason != "rate_limit" and not (http_status == 429 and self.limits):
                     self.limits += 1
                 self.reason = "rate_limit"
-            elif isinstance(error, dict) and error.get("type") == "upstream_disconnect":
-                self.reason = "disconnect"
-            elif isinstance(error, dict) and error.get("type") == "content_filter":
-                self.reason = "content_filter"
             else:
-                self.reason = "error"
+                self.reason = self.failure
             return
         self.usage((payload.get("usage") or {}).get("total_tokens"))
         for choice in payload.get("choices") or []:
@@ -174,11 +172,13 @@ class Record:
         # The Tavern reader may disconnect immediately after receiving an SSE error.
         if self.reason == "rate_limit":
             return "stream_429" if self.first is not None else "429"
-        if self.reason in ("stream_disconnect", "disconnect"):
+        if self.reason == "stream_disconnect":
             return self.reason
-        if code == 502:
-            return "disconnect"
-        if code == 499 or not complete:
+        if code == 499 or self.failure == "499":
+            return "cancelled"
+        if self.failure:
+            return self.failure
+        if not complete:
             return "cancelled"
         if code >= 400:
             return str(code)
@@ -222,9 +222,9 @@ class ChatMetrics:
             nonlocal code, complete
             if event["type"] == "http.response.start":
                 code = event["status"]
-            if event["type"] == "http.response.body" and record.model and code < 400:
+            if event["type"] == "http.response.body" and record.model:
                 try:
-                    record.observe(event.get("body", b""))
+                    record.observe(event.get("body", b""), code)
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass  # Unexpected payloads must never break delivery.
             await send(event)
@@ -268,4 +268,6 @@ async def stats(since: str = "", key=Depends(get_api_key)):
                "revision": history.revision, "limit": LIMIT, "persistent": bool(history.path)}
     if since != history.revision:
         payload["recent"] = list(reversed(history.rows))
+    if not since:
+        payload["guide"] = GUIDE
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})

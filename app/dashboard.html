@@ -20,6 +20,10 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 #active strong{color:var(--blue);font-size:15px}#active .waiting strong,#active .waiting b{color:var(--amber)}
 #active .phase{margin:6px 0;font-size:13px;gap:4px}#active b{font-size:19px;line-height:1.2;color:var(--teal)}
 #active .track{height:4px;background:#f0e5d0;margin:8px 0}#active .track div{background:#dc8a2d}
+.advice{color:#82430f;background:#fff6e9;border-radius:8px;line-height:1.6;font-size:13px;padding:7px 10px;grid-column:1/-1}
+#active .advice{margin-top:7px;padding:0;background:none}
+#latest:not(:empty){margin-bottom:12px;border-left:3px solid #df923a;padding:10px 13px}
+#latest:empty{display:none}
 .line{display:grid;grid-template-columns:1.1fr 2.35fr .95fr .82fr .82fr 1fr .8fr 1fr;gap:8px;align-items:center;padding:13px 0;border-bottom:1px solid #ebeff3;font-size:13px}.line:last-child{border:0}.line>span:nth-child(n+4){text-align:right}.line .name{word-break:break-word;font-weight:550}.line small{display:block}.head{color:var(--sub);font-size:12px;margin-top:10px}.tag{font-size:12px;justify-self:start;padding:3px 9px;border-radius:6px;color:#a34229;background:#fff0e9}.ok{color:var(--teal);background:#e3f6f0}.cancelled{color:#5f6e83;background:#edf1f5}.limited{color:var(--amber);font-weight:bold}.blank{text-align:center;color:var(--sub);padding:35px 0}#more{margin:14px auto 0;display:block}details{margin:16px 0 32px}summary{cursor:pointer}details p{margin:7px 0}
 @media(max-width:760px){.wrap{width:calc(100% - 28px)}header .wrap{height:55px;gap:7px}header b{font-size:15px}header button{font-size:12px;padding:4px 9px;min-height:32px}.tools{margin:17px 0 12px}.tools .row{width:100%;gap:7px}h1{font-size:21px}#model{flex:1;max-width:none}.panel{padding:14px;border-radius:12px}.kpis,.split{gap:9px;margin-bottom:9px}.kpis{grid-template-columns:1fr 1fr}.kpis article:first-child{padding-top:12px}.kpis b{font-size:clamp(20px,6vw,28px);margin:4px 0}.split{grid-template-columns:1fr}#chart{height:122px}.line{grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 3px;padding:14px 0;font-size:12px}.line.head{display:none}.line .name{grid-column:1/4;grid-row:1}.line>span:first-child{grid-column:1/4;grid-row:2;font-size:11px;color:var(--sub);margin-top:-8px}.line>span:first-child small{display:inline;margin-left:6px}.line .tag{grid-column:4/6;grid-row:1/3;justify-self:end}.line>span:nth-child(n+4){text-align:left;overflow-wrap:anywhere}.line>span:nth-child(n+4):before{display:block;content:attr(data-title);font-size:11px;color:var(--sub);font-weight:400}.line>span:last-child{text-align:right}.legend i{margin-left:6px}#signal{font-size:11px}}
 </style>
@@ -38,7 +42,7 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 <select id="model" aria-label="筛选模型"><option value="">全部模型</option></select>
 <select id="range" aria-label="统计范围"><option value="20">最近 20 次</option><option value="50" selected>最近 50 次</option><option value="200">最近 200 次</option></select>
 <button id="refresh" aria-label="立即刷新" title="立即刷新"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/></svg></button></div></div>
-<p id="warn" role="alert"></p><div id="active"></div>
+<p id="warn" role="alert"></p><div id="active"></div><p class="advice" id="latest" role="status"></p>
 <div id="kpis" class="kpis"></div>
 <div class="split">
 <section class="panel"><div class="row between"><h2>耗时趋势</h2><small class="legend"><i></i>首字前<i></i>输出阶段<i></i>遇到 429</small></div>
@@ -64,13 +68,15 @@ const mean=(rows,k)=>{let v=rows.map(r=>r[k]).filter(n=>n!=null);return v.length
 const sum=(rows,k)=>rows.reduce((a,r)=>a+(r[k]||0),0), won=r=>r.status==="ok", counted=r=>r.status!=="cancelled";
 const rate=rows=>rows.length?+(100*rows.filter(won).length/rows.length).toFixed(1)+"%":"—";
 const hit=r=>r.limits>0||r.status==="429", name=m=>m.replace(/^\[(EXPRESS|PAY)\]\s*/,""), time=t=>new Date(t).toTimeString().slice(0,8);
-const status=r=>({ok:r.disconnects?"断连恢复":"成功",disconnect:"首字前断连",stream_disconnect:"出字后断连",error:"异常",length:"长度截断",empty:"空回复",blocked:"拦截",cancelled:"已取消",429:"限流 429",stream_429:"出字后 429"})[r.status]||r.status;
+const status=r=>({ok:r.disconnects?"断连恢复":"成功",cancelled:"已取消"})[r.status]||data.guide?.[r.status]?.[0]||r.status;
+const advice=r=>data.guide?.[r.status]?.[1]||(/^[45]\d\d$/.test(r.status)?"核对请求和服务配置后重试。":"");
 function add(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
 let password="",data,rows=[],limit=10,index=-1,timer,controller,ticker,synced=0;
 function renderActive(){
  clearInterval(ticker);
  const area=$("active"),clocks=[];
  area.replaceChildren();
+ $("latest").textContent="";
  for(const r of data.active){
    if($("model").value&&r.model!==$("model").value)continue;
    const waiting=r.status==="waiting",box=add(area,"article",null,r.status);
@@ -80,13 +86,16 @@ function renderActive(){
    const phase=add(box,"div",null,"row between phase");
    let clock,bar;
    if(waiting){
-     const why=r.wait_code===502?"上游断连":r.wait_code===429?"429 限流":"上游繁忙";
+     const why=r.wait_code===502?"上游断连":status({status:r.wait_code});
      add(phase,"span",why+" · 距第 "+r.next_round+" 轮"+(r.attempts?"重试":"开始"));
      clock=add(phase,"b");bar=add(add(box,"div",null,"track"),"div");
    }else{
      add(phase,"span",r.first==null?"等待首字":"正在输出 · 首字 "+sec(r.first));
    }
    const note=add(box,"small");
+   if(waiting&&r.wait_code===502){
+     add(box,"p","正在自动重连。若反复断连，可先在酒馆停止生成，更换代理节点后重试。","advice");
+   }
    clocks.push(age=>{
      if(waiting){
        const left=Math.max(0,r.retry_in_ms-age);
@@ -95,6 +104,10 @@ function renderActive(){
      }
      note.textContent="已用 "+Math.floor((r.elapsed+age)/1000)+" 秒 · 已尝试 "+r.attempts+" 次 · 429 × "+r.limits+(r.disconnects?" · 断连 × "+r.disconnects:"");
    });
+ }
+ const last=rows[0];
+ if(!area.childElementCount&&last&&advice(last)){
+   $("latest").textContent="上次请求 · "+time(last.time)+" · "+status(last)+"　"+advice(last)
  }
  const tick=()=>{const age=performance.now()-synced;for(const update of clocks)update(age)};
  tick();
@@ -142,6 +155,7 @@ function table(){
      if(i===3&&r.limits)add(cell,"small","429×"+r.limits,"limited")
      if(i===3&&r.disconnects)add(cell,"small","断连×"+r.disconnects)
    })
+   if(advice(r))add(line,"p",advice(r),"advice")
  }
  if(!rows.length)add($("logs"),"p","用酒馆发送一条消息后，请求记录会出现在这里。","blank");
  $("more").hidden=limit>=rows.length;
@@ -175,7 +189,7 @@ $("more").onclick=()=>{limit+=20;table()};
 function lock(){
  clearInterval(ticker);
  clearTimeout(timer);controller?.abort();password="";data=null;rows=[];$("key").value="";$("board").hidden=$("lock").hidden=true;$("gate").hidden=false;
- for(const id of ["active","kpis","models","logs","model","detail","warn","summary","recover"])$(id).replaceChildren();
+ for(const id of ["active","latest","kpis","models","logs","model","detail","warn","summary","recover"])$(id).replaceChildren();
  canvas.width=0;$("signal").className="";$("signal").textContent="本地监控";$("key").focus()
 }
 async function load(){

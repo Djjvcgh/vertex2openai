@@ -1,5 +1,7 @@
 import asyncio
 import json
+import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -190,6 +192,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             response = await self.chat()
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["error"]["type"], "upstream_disconnect")
+        self.assertIn("更换节点", response.json()["error"]["message"])
         row, = self.history.rows
         self.assertEqual((row["status"], row["first"], row["disconnects"]), ("disconnect", None, 3))
         self.assertEqual(self.build.await_count, 3)
@@ -241,6 +244,78 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks[-1]["interrupted"], "upstream_disconnect")
         row, = self.history.rows
         self.assertEqual((row["status"], row["limits"], row["disconnects"]), ("stream_disconnect", 0, 1))
+        stats = (await self.http.get("/v1/stats", headers=self.headers)).json()
+        self.assertIn("更换节点", stats["guide"][row["status"]][1])
+        self.assertNotIn("更换节点", response.text)
+        self.assertNotIn("guide", (await self.http.get("/v1/stats?since=" + stats["revision"],
+                                                       headers=self.headers)).json())
+
+    async def test_explicit_http_errors_keep_codes_and_suggestions(self):
+        for code in (400, 401, 403, 404, 407, 408, 413, 422, 429, 500, 502, 503, 504, 507):
+            with self.subTest(code=code), patch.object(config, "RETRY_429_ROUNDS", 1):
+                request = httpx.Request("POST", "https://test.invalid/?key=private-key")
+                upstream = httpx.Response(code, request=request)
+                self.build.side_effect = httpx.HTTPStatusError("private-message 429", request=request, response=upstream)
+                response = await self.chat(model=f"gemini-4-{code}")
+                self.assertEqual(response.status_code, code)
+                error = response.json()["error"]
+                self.assertEqual(error["code"], code)
+                self.assertIn(str(code), error["message"])
+                self.assertNotIn("更换节点", response.text)
+                self.assertNotIn("private", response.text)
+                row = self.history.rows[-1]
+                self.assertEqual((row["status"], row["disconnects"], row["limits"]), (str(code), 0, int(code == 429)))
+
+    async def test_diagnostic_after_heartbeat_preserves_upstream_status(self):
+        async def delayed(*_):
+            await asyncio.sleep(0.04)
+            raise errors.ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                                                     "message": "private-message 429"}})
+        self.build.side_effect = delayed
+        with patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005):
+            response = await self.chat()
+        self.assertIn(": keep-alive", response.text)
+        self.assertEqual(response.status_code, 200)
+        error, = [json.loads(line[6:])["error"] for line in response.text.splitlines() if line.startswith("data: {")]
+        self.assertEqual(error["code"], 400)
+        self.assertIn("参数", error["message"])
+        self.assertNotIn("private", response.text)
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["attempts"], row["limits"]), ("400", 1, 0))
+
+    async def test_classify_connection_failures_without_blind_retries(self):
+        tls = httpx.ConnectError("connect failed")
+        tls.__cause__ = ssl.SSLCertVerificationError("private-message")
+        for exc, status, hint in (
+            (httpx.ProxyError("407 Proxy Authentication Required"), "407", "认证"),
+            (httpx.ProxyError("tunnel refused"), "proxy", "更换节点"),
+            (httpx.ConnectError("refused"), "connect", "更换节点"),
+            (socket.gaierror("unknown host"), "dns", "DNS"),
+            (tls, "tls", "证书"),
+            (ValueError("private-message 429 or 503"), "error", "Termux"),
+        ):
+            with self.subTest(status=status):
+                self.build.side_effect = exc
+                response = await self.chat(stream=False)
+                self.assertIn(hint, response.json()["error"]["message"])
+                self.assertNotIn("private", response.text)
+                row = self.history.rows[-1]
+                self.assertEqual((row["status"], row["attempts"], row["disconnects"]), (status, 1, 0))
+
+    async def test_stream_error_code_after_output_and_tool_failure(self):
+        self.build.return_value = client_for(event({"text": "partial"}), errors.ServerError(
+            500, {"error": {"code": 500, "status": "INTERNAL"}}, response=httpx.Response(200)))
+        response = await self.chat()
+        self.assertEqual(response.text.count("partial"), 1)
+        self.assertEqual(self.history.rows[-1]["status"], "500")
+        for finish, status in (("MALFORMED_FUNCTION_CALL", "tool"), ("SAFETY", "blocked")):
+            for stream, fake in ((True, False), (True, True), (False, False)):
+                with self.subTest(finish=finish, stream=stream, fake=fake), patch.object(
+                        config, "FAKE_STREAMING_ENABLED", fake):
+                    self.build.return_value = client_for({"candidates": [{"finishReason": finish}]})
+                    await self.chat(stream=stream)
+                    row = self.history.rows[-1]
+                    self.assertEqual((row["status"], row["attempts"], row["disconnects"]), (status, 1, 0))
 
     async def test_tavern_no_duplicate_header_and_closed_partial_json(self):
         name = "corridor_submit_story"
@@ -280,7 +355,8 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(chat_api, "backoff", return_value=0.01):
             response = await self.chat(stream=False)
             self.assertEqual(response.json()["choices"][0]["message"]["content"], "ok")
-            await self.chat(stream=False)
+            bad = await self.chat(stream=False)
+            self.assertEqual(bad.status_code, 400)
         self.assertEqual(self.build.await_count, 3)
         self.assertEqual([r["disconnects"] for r in self.history.rows], [1, 0])
 
