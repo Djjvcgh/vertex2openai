@@ -12,6 +12,13 @@ from fastapi.responses import Response, StreamingResponse
 
 import config
 import metrics
+from diagnostics import GUIDE
+
+
+def _notice(message):
+    # SillyTavern recognizes a top-level message. Keep it out of model text,
+    # tool arguments and the standard error field (which can abort a stream).
+    return b"data: " + json.dumps({"choices": [], "message": message}).encode() + b"\n\n"
 
 
 class IncompleteStream(ConnectionError):
@@ -77,6 +84,8 @@ async def prime(response):
                     terminal = {k: first[k] for k in ("id", "object", "created", "model") if k in first}
                     terminal["choices"] = [{"index": 0, "delta": {}, "finish_reason": "length"}]
                     terminal["interrupted"] = "upstream_disconnect"
+                    if config.TAVERN_STREAM_ALERTS:
+                        terminal["message"] = "。".join(GUIDE["stream_disconnect"])
                     yield f"data: {json.dumps(terminal)}\n\n"
                 yield "data: [DONE]\n\n"
 
@@ -101,6 +110,7 @@ class LiveResponse(Response):
         finished = False
         last_send = time.monotonic()
         lock = asyncio.Lock()
+        record = metrics.current.get()
 
         async def write(body, more=True):
             nonlocal started, last_send
@@ -114,6 +124,7 @@ class LiveResponse(Response):
             last_send = time.monotonic()
 
         async def heartbeat():
+            notified = set()
             while True:
                 await asyncio.sleep(max(0, last_send + interval - time.monotonic()))
                 async with lock:
@@ -121,6 +132,19 @@ class LiveResponse(Response):
                         return
                     if time.monotonic() - last_send >= interval:
                         await write(b": keep-alive\n\n")
+                        if not config.TAVERN_STREAM_ALERTS or not record or not record.wait_code:
+                            continue
+                        code = record.wait_code
+                        if code in notified:
+                            continue
+                        if code == 502 and record.disconnects >= 2:
+                            notice = f"已断连 {record.disconnects} 次，正在重连。若持续断开，可停止生成并更换代理节点。"
+                        elif code in (429, 503, 504) and record.round >= 3:
+                            notice = f"{GUIDE[str(code)][0]}。正在等待第 {record.next_round} 轮，仍会自动重试。"
+                        else:
+                            continue
+                        notified.add(code)
+                        await write(_notice(notice))
 
         async def watch_disconnect():
             while True:
@@ -138,14 +162,18 @@ class LiveResponse(Response):
                 if isinstance(result, StreamingResponse):
                     async for event in result.body_iterator:
                         async with lock:
-                            await write(event.encode() if isinstance(event, str) else event)
+                            body = event.encode() if isinstance(event, str) else event
+                            if config.TAVERN_STREAM_ALERTS and body == b"data: [DONE]\n\n" and record and not record.failure:
+                                outcome = record.outcome(200, True)
+                                if outcome in ("length", "blocked", "empty"):
+                                    await write(_notice("。".join(GUIDE[outcome])))
+                            await write(body)
                 async with lock:
                     finished = True
                     if isinstance(result, StreamingResponse):
                         await write(b"", False)
                     elif started:
                         # HTTP headers already went out with a heartbeat.
-                        record = metrics.current.get()
                         if result.status_code == 429 and record and record.limits:
                             # The last failed attempt is already counted in the retry loop.
                             record.reason = "rate_limit"

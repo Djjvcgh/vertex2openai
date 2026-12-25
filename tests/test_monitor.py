@@ -58,6 +58,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             (auth, "API_KEY", "test-secret"), (auth, "HUGGINGFACE", False),
             (metrics, "history", self.history), (config, "ROUNDROBIN", True),
             (config, "FAKE_STREAMING_ENABLED", False), (config, "RETRY_429_ROUNDS", 3),
+            (config, "DISCONNECT_LIMIT", 3), (config, "TAVERN_STREAM_ALERTS", True),
             (config, "RETRY_429_MAX_DELAY_SECONDS", 15),
             (chat_api, "cooldowns", limits.Cooldowns()),
             (app.state.express_key_manager, "express_keys", ["private-key"]),
@@ -172,10 +173,11 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         row, = self.history.rows
         self.assertEqual((row["status"], row["limits"]), ("length", 1))
 
-    async def test_network_then_success_shares_budget_with_rate_limit(self):
+    async def test_network_then_success_independent_of_rate_limit(self):
         first = client_for(event({"text": "uncommitted", "thought": True}), aiohttp.ServerDisconnectedError())
         self.build.side_effect = [first, limited(), client_for(event({"text": "recovered"}, "STOP"))]
-        with patch.object(chat_api, "backoff", return_value=0.025), patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005):
+        with patch.object(chat_api, "backoff", return_value=0.025), patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005), \
+                patch.object(config, "RETRY_429_ROUNDS", 2), patch.object(config, "DISCONNECT_LIMIT", 2):
             response = await self.chat()
         row, = self.history.rows
         self.assertEqual((row["status"], row["attempts"], row["limits"], row["disconnects"]), ("ok", 3, 1, 1))
@@ -188,11 +190,12 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_network_retry_exhaustion(self):
         self.build.side_effect = aiohttp.ServerDisconnectedError()
-        with patch.object(chat_api, "backoff", return_value=0.01):
+        with patch.object(chat_api, "backoff", return_value=0.01), patch.object(config, "RETRY_429_ROUNDS", 100):
             response = await self.chat()
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["error"]["type"], "upstream_disconnect")
         self.assertIn("更换节点", response.json()["error"]["message"])
+        self.assertIn("3 次", response.json()["error"]["message"])
         row, = self.history.rows
         self.assertEqual((row["status"], row["first"], row["disconnects"]), ("disconnect", None, 3))
         self.assertEqual(self.build.await_count, 3)
@@ -208,7 +211,12 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertIn(": keep-alive", response.text)
             self.assertEqual(response.text.count("[DONE]"), 1)
-            error, = [json.loads(line[6:])["error"] for line in response.text.splitlines() if line.startswith("data: {")]
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+            error, = [event["error"] for event in events if "error" in event]
+            self.assertLessEqual(len(events), 2)
+            for event in events[:-1]:
+                self.assertEqual(event["choices"], [])
+                self.assertIn("重连", event["message"])
             self.assertEqual(error["code"], code)
             row = self.history.rows[-1]
             self.assertEqual(row["status"], status)
@@ -242,13 +250,103 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(c["choices"][0]["delta"].get("content","") for c in chunks), "first second")
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length")
         self.assertEqual(chunks[-1]["interrupted"], "upstream_disconnect")
+        self.assertIn("更换节点", chunks[-1]["message"])
         row, = self.history.rows
         self.assertEqual((row["status"], row["limits"], row["disconnects"]), ("stream_disconnect", 0, 1))
         stats = (await self.http.get("/v1/stats", headers=self.headers)).json()
         self.assertIn("更换节点", stats["guide"][row["status"]][1])
-        self.assertNotIn("更换节点", response.text)
+        self.assertEqual(sum("message" in chunk for chunk in chunks), 1)
         self.assertNotIn("guide", (await self.http.get("/v1/stats?since=" + stats["revision"],
                                                        headers=self.headers)).json())
+
+    async def test_multi_key_disconnect_budget_survives_429_and_key_change(self):
+        drop = aiohttp.ServerDisconnectedError()
+        self.build.side_effect = [drop, limited(), drop, client_for(event({"text": "unreachable"}, "STOP"))]
+        with patch.object(app.state.express_key_manager, "express_keys", ["a", "b"]), \
+                patch.object(config, "RETRY_429_ROUNDS", 100), patch.object(config, "DISCONNECT_LIMIT", 2), \
+                patch.object(chat_api, "backoff", return_value=0.02):
+            response = await self.chat()
+        self.assertEqual([call.args[0] for call in self.build.await_args_list], ["a", "a", "b"])
+        self.assertIn("2 次", response.json()["error"]["message"])
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["limits"], row["disconnects"]), ("disconnect", 1, 2))
+        self.assertNotIn(("gemini-4-carbon", 1), chat_api.cooldowns.until)
+
+    async def test_disable_reconnect_does_not_disable_429_retries(self):
+        self.build.side_effect = [limited(), limited(), aiohttp.ServerDisconnectedError()]
+        with patch.object(config, "DISCONNECT_LIMIT", 1), patch.object(chat_api, "backoff", return_value=0.02):
+            response = await self.chat(stream=False)
+        self.assertEqual(response.status_code, 502)
+        row, = self.history.rows
+        self.assertEqual((row["attempts"], row["limits"], row["disconnects"]), (3, 2, 1))
+
+    async def test_reconnect_alert_once_without_first_token_or_round_change(self):
+        drop = aiohttp.ServerDisconnectedError()
+        self.build.side_effect = [drop, drop, drop, client_for(event({"text": "ok"}, "STOP"))]
+        snapshots = []
+        async def hold(*_):
+            snapshots.append(metrics.current.get().snapshot())
+            await asyncio.sleep(0.05)
+            return False
+        with patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005), patch.object(config, "DISCONNECT_LIMIT", 4), \
+                patch.object(config, "RETRY_429_ROUNDS", 1), patch.object(chat_api, "_sleep_unless_disconnected", hold):
+            response = await self.chat()
+        self.assertEqual([(r["round"], r["disconnects"], r["disconnect_limit"], r["first"]) for r in snapshots],
+                         [(1, 1, 4, None), (1, 2, 4, None), (1, 3, 4, None)])
+        chunks = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        alert, = [c for c in chunks if "message" in c]
+        self.assertEqual(alert["choices"], [])
+        self.assertIn("更换代理节点", alert["message"])
+        self.assertEqual(self.history.rows[-1]["status"], "ok")
+        self.assertGreaterEqual(self.history.rows[-1]["first"], 130)
+
+    async def test_alerts_can_be_disabled_without_hiding_errors(self):
+        self.build.side_effect = [client_for(event({"text": "partial"}), aiohttp.ServerDisconnectedError()),
+                                  ValueError("400 INVALID_ARGUMENT")]
+        with patch.object(config, "TAVERN_STREAM_ALERTS", False):
+            response = await self.chat()
+            self.assertNotIn('"message"', response.text)
+            self.assertIn("upstream_disconnect", response.text)
+            self.assertIn("参数", (await self.chat()).json()["error"]["message"])
+
+    async def test_429_wait_notice_only_once_across_many_rounds(self):
+        self.build.side_effect = [limited() for _ in range(5)] + [client_for(event({"text": "ok"}, "STOP"))]
+        with patch.object(config, "SSE_HEARTBEAT_SECONDS", 0.005), patch.object(chat_api, "backoff", return_value=0.055), \
+                patch.object(config, "RETRY_429_ROUNDS", 100):
+            response = await self.chat()
+        chunks = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        notice, = [c for c in chunks if "message" in c]
+        self.assertIn("429", notice["message"])
+        self.assertNotIn("节点", notice["message"])
+        self.assertEqual(notice["choices"], [])
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["attempts"], row["limits"], row["disconnects"]), ("ok", 6, 5, 0))
+
+    async def test_reconnect_respects_new_cooldown_from_another_request(self):
+        async def cool(*_):
+            chat_api.cooldowns.pause("gemini-4-carbon", 0, 90, 429)
+            return False
+        self.build.side_effect = [aiohttp.ServerDisconnectedError(), client_for(event({"text": "ok"}, "STOP"))]
+        with patch.object(app.state.express_key_manager, "express_keys", ["a", "b"]), \
+                patch.object(chat_api, "_sleep_unless_disconnected", cool):
+            await self.chat()
+        self.assertEqual([call.args[0] for call in self.build.await_args_list], ["a", "b"])
+        row, = self.history.rows
+        self.assertEqual((row["status"], row["attempts"], row["disconnects"]), ("ok", 2, 1))
+
+    async def test_direct_and_sa_reconnects_independent_of_express_rounds(self):
+        with patch.object(config, "RETRY_429_ROUNDS", 100), patch.object(config, "DISCONNECT_LIMIT", 2), \
+                patch.object(chat_api, "backoff", return_value=0.01), \
+                patch.object(chat_api.OpenAIDirectHandler, "process_request", side_effect=httpx.ReadError("gone")) as direct, \
+                patch.object(app.state.credential_manager, "get_credentials", return_value=(object(), "project")), \
+                patch.object(chat_api.genai, "Client", side_effect=aiohttp.ServerDisconnectedError()) as sa:
+            for model in ("gemini-4-carbon-openai", "[PAY]gemini-4-carbon"):
+                result = await self.http.post("/v1/chat/completions", headers=self.headers,
+                                              json={"model": model if model.startswith("[") else "[EXPRESS] " + model,
+                                                    "messages": [], "stream": True})
+                self.assertEqual(result.status_code, 502)
+                self.assertEqual(self.history.rows[-1]["disconnects"], 2)
+            self.assertEqual((direct.await_count, sa.call_count), (2, 2))
 
     async def test_explicit_http_errors_keep_codes_and_suggestions(self):
         for code in (400, 401, 403, 404, 407, 408, 413, 422, 429, 500, 502, 503, 504, 507):

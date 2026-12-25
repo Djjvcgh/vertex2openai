@@ -85,6 +85,7 @@ class Record:
         self.waited = 0
         self.wait_start = None
         self.round = 0
+        self.disconnect_limit = None
         self.round_limit = self.next_round = self.retry_at = self.wait_code = None
         self.tool = ""
 
@@ -109,7 +110,7 @@ class Record:
         # Keep the persisted history schema compatible with earlier versions.
         if status is None and self.round_limit:
             row.update(round=self.round, round_limit=self.round_limit, next_round=self.next_round,
-                       wait_code=self.wait_code,
+                       wait_code=self.wait_code, disconnect_limit=self.disconnect_limit,
                        delay_ms=round((self.retry_at - self.wait_start) * 1000) if waiting else None,
                        retry_in_ms=max(0, round((self.retry_at - now) * 1000)) if waiting else None)
         return row

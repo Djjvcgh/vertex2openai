@@ -27,6 +27,7 @@ else:
 FAKE_STREAMING_ENABLED = os.environ.get("FAKE_STREAMING", "false").lower() == "true"
 FAKE_STREAMING_INTERVAL_SECONDS = float(os.environ.get("FAKE_STREAMING_INTERVAL", "1.0"))
 SSE_HEARTBEAT_SECONDS = max(0.0, float(os.environ.get("SSE_HEARTBEAT_SECONDS", "10")))
+TAVERN_STREAM_ALERTS = os.environ.get("TAVERN_STREAM_ALERTS", "true").lower() == "true"
 
 # URL for the remote JSON file containing model lists
 MODELS_CONFIG_URL = os.environ.get("MODELS_CONFIG_URL", "https://raw.githubusercontent.com/gzzhongqi/vertex2openai/refs/heads/main/vertexModels.json")
@@ -45,6 +46,8 @@ SAFETY_SCORE = os.environ.get("SAFETY_SCORE", "false").lower() == "true"
 PROXY_URL = os.environ.get("PROXY_URL")
 SSL_CERT_FILE = os.environ.get("SSL_CERT_FILE")
 
+# Transport failures are counted per request across all keys and Express rounds.
+DISCONNECT_LIMIT = max(1, int(os.environ.get("DISCONNECT_LIMIT", "3")))
 # Express 429 / transient error auto-retry settings
 RETRY_429_ROUNDS = max(1, int(os.environ.get("RETRY_429_ROUNDS", "6")))
 RETRY_429_DELAY_SECONDS = max(0.5, float(os.environ.get("RETRY_429_DELAY", "3.0")))

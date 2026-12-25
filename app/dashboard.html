@@ -55,7 +55,7 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 <div id="logs"></div><button id="more" hidden>查看更多</button></section>
 <details><summary id="storage"></summary>
 <p>第 1 轮包含首次调用。轮内换 Key 只增加尝试次数。倒计时对应本次冷却，若其他请求延长了冷却，以下次刷新为准。出字后 429 表示同一条流已返回正文或工具参数，随后收到限流错误。不会自动重发已开始输出的请求。</p>
-<p>首字前断连会尝试重连。断连恢复表示重试后正常完成。出字后断连会保留已收到的部分，不会自动重发。断连次数和 429 分别统计。心跳不计入首字或 Token。</p>
+<p>首字前断连在当前轮内重连，累计达到断连上限时停止。换 Key 或遇到 429 都不会重置断连次数。断连恢复表示重试后正常完成。出字后断连会保留已收到的部分，不会自动重发。心跳和酒馆提示不计入首字或 Token。</p>
 <p>每次已通过验证的聊天请求计一局。胜率 = 收到正文或工具参数且正常结束的局数 ÷ 已结束局数。取消不计胜负，截断、空回复和报错均记为未胜。</p>
 <p>首字从中转接收请求算起，包含等待和重试，排除思考、心跳和反截断工具的空开头。平均首字只统计有输出的请求。耗时到中转发完响应为止。平均和累计耗时不含取消。</p>
 <p>尝试和等待统计中转对 Express 的 Key 调用和退避时间。橙色圆点标记遇到过 429 的请求。总 Token 按上游回报累计，可能含思考，未回报显示为 —。统计不含聊天正文。</p>
@@ -82,12 +82,13 @@ function renderActive(){
    const waiting=r.status==="waiting",box=add(area,"article",null,r.status);
    const head=add(box,"div",null,"row between");
    add(head,"h2",name(r.model));
-   if(r.round_limit)add(head,"strong",r.round?"第 "+r.round+" / "+r.round_limit+" 轮":"首轮前 · 共 "+r.round_limit+" 轮");
+   if(waiting&&r.wait_code===502)add(head,"strong","断连 "+r.disconnects+" / "+r.disconnect_limit+" 次");
+   else if(r.round_limit)add(head,"strong",r.round?"第 "+r.round+" / "+r.round_limit+" 轮":"首轮前 · 共 "+r.round_limit+" 轮");
    const phase=add(box,"div",null,"row between phase");
    let clock,bar;
    if(waiting){
-     const why=r.wait_code===502?"上游断连":status({status:r.wait_code});
-     add(phase,"span",why+" · 距第 "+r.next_round+" 轮"+(r.attempts?"重试":"开始"));
+     const label=r.wait_code===502?"距第 "+r.disconnects+" 次重连":status({status:r.wait_code})+" · 距第 "+r.next_round+" 轮"+(r.attempts?"重试":"开始");
+     add(phase,"span",label);
      clock=add(phase,"b");bar=add(add(box,"div",null,"track"),"div");
    }else{
      add(phase,"span",r.first==null?"等待首字":"正在输出 · 首字 "+sec(r.first));
