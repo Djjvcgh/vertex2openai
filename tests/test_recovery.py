@@ -2,12 +2,57 @@ import asyncio
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_monitor import MonitorFixture, app, client_for, config, event, recovery, types, aiohttp, limited
+from models import OpenAIRequest
 
 
 class RecoveryTests(MonitorFixture):
+    async def test_live_text_envelopes_only_return_decoded_content(self):
+        origin = {"Origin": "http://localhost:8000"}
+        for name in ("output_everything_here", "corridor_submit_story"):
+            keys = (await self.http.post("/v1/replies/prepare", headers=origin)).json()
+            self.headers["X-Vertex-Run"] = keys["vertex_run"]
+            first = event({"functionCall": {"name": name, "willContinue": True}})
+            part = event({"functionCall": {"partialArgs": [
+                {"jsonPath": "$.content", "stringValue": '正文"\n', "willContinue": True}], "willContinue": True}})
+            last = event({"functionCall": {"partialArgs": [
+                {"jsonPath": "$.content", "stringValue": "末尾🌟"}]}}, "STOP", 20)
+            self.build.return_value = client_for(first, part, last)
+            await self.chat(tools=[{"type": "function", "function": {"name": name,
+                        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}],
+                        tool_choice={"type": "function", "function": {"name": name}})
+            headers = {**origin, "X-Vertex-Read": keys["vertex_read"]}
+            status = await self.http.post("/v1/replies/status", headers=headers)
+            self.assertEqual(status.json(), {"status": "ok", "clipped": False, "can_resume": True, "text_tool": True})
+            result = (await self.http.post("/v1/replies/recover", headers=headers)).json()
+            self.assertTrue(result["can_resume"] and result["text_tool"])
+            self.assertEqual(result["text"], '正文"\n末尾🌟')
+            self.assertNotIn(name, str(result))
+        self.assertEqual(self.build.await_count, 2)
+
+    def test_unsafe_or_ambiguous_tools_never_become_live_text(self):
+        name = "output_everything_here"
+        tool = {"type": "function", "function": {"name": name, "parameters": {
+            "type": "object", "properties": {"content": {"type": "string"}}}}}
+        payload = OpenAIRequest(model="test", messages=[], tools=[tool], tool_choice="required")
+        self.assertEqual(payload.text_output_tool(), name)
+        def call(target=name, index=0, **extra):
+            return {"tool_calls": [{"index": index, "type": "function", "function": {
+                "name": target, "arguments": json.dumps(dict(content="text", **extra))}}]}
+        for sequence in ([call("other")], [call(), call()], [call(), call("other", 1)],
+                         [call(extra=1)], [{"content": "before"}, call()], [call(), {"content": "after"}],
+                         [{"images": ["image"]}, call()]):
+            item = recovery.Capture(SimpleNamespace(model="test", time=0), "token", ("host", "key"), payload)
+            for delta in sequence:
+                item.observe(delta)
+            item.finalize()
+            self.assertFalse(item.text_only)
+        payload.tools[0]["function"]["parameters"]["properties"]["other"] = {"type": "string"}
+        self.assertIsNone(payload.text_output_tool())
+
     async def prepare(self):
         r = await self.http.post("/v1/replies/prepare")
         self.assertEqual(r.status_code, 200)

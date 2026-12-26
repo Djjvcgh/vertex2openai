@@ -2,12 +2,12 @@
 // or retain a second transcript. Tavern's stream frames contain cumulative text.
 const idle = 12000;
 
-export function watchStream(run, current, show, onClose) {
+export function watchStream(run, current, onClose) {
     const p = run.processor, signal = p.abortController?.signal;
     if (!signal || signal.aborted || typeof p.generate !== 'function') return;
     const transport = new AbortController();
     const originalFetch = window.fetch, generate = p.generate;
-    let pending, timer, checking, shown, closed = false;
+    let pending, timer, checking, closed = false;
 
     function unhook() {
         if (window.fetch === intercept) window.fetch = originalFetch;
@@ -20,8 +20,6 @@ export function watchStream(run, current, show, onClose) {
         unhook();
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
-        if (shown) show(false);
-        shown = undefined;
         onClose();
     }
 
@@ -42,8 +40,6 @@ export function watchStream(run, current, show, onClose) {
             });
         } finally {
             pending = undefined;
-            if (shown) show(false);
-            shown = undefined;
         }
     }
 
@@ -104,40 +100,60 @@ export function watchStream(run, current, show, onClose) {
         return generate.apply(this, args);
     }
 
+    async function lookup(path) {
+        const response = await fetch(run.base + path, {
+            method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+            headers: { 'X-Vertex-Read': run.ticket }, signal: AbortSignal.timeout(5000),
+        });
+        if (response.status === 202) return null;
+        if (response.status !== 200) throw new Error('Reply unavailable');
+        return response.json();
+    }
+
+    function safe(result) {
+        return result?.can_resume === true && !result.clipped && ['ok', 'length'].includes(result.status)
+            && (!result.text_tool || run.allowTextTool === true)
+            && !p.toolCalls?.length && !p.swipes?.length && !p.images?.length;
+    }
+
     async function check(manual) {
         const turn = pending;
-        if (closed || !turn || checking || (!manual && shown)) return;
+        if (closed || !turn || checking || (!manual && turn.blocked)) return;
+        const stale = () => closed || pending !== turn || signal.aborted || p.isStopped || p.isFinished
+            || (!manual && document.hidden);
         checking = true;
         try {
-            const response = await fetch(run.base + (manual ? 'recover' : 'status'), {
-                method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
-                headers: { 'X-Vertex-Read': run.ticket }, signal: AbortSignal.timeout(5000),
-            });
-            const result = response.status === 200 ? await response.json() : null;
-            if (closed || pending !== turn) return;
-            if (response.status === 202) {
+            // While waiting or retrying, poll metadata only. Revalidate both
+            // the pending read and the chat after downloading the final text.
+            let result = await lookup(manual ? 'recover' : 'status');
+            if (stale()) return;
+            if (!result) {
                 if (manual) toastr.info('中转仍在生成或等待重试，已保留原连接。');
                 return;
             }
-            if (!result?.can_resume || p.toolCalls?.length || p.swipes?.length || p.images?.length) {
+            if (!safe(result)) {
+                turn.blocked = true;
                 if (manual) toastr.warning('暂无可安全接续的完整正文，已保留原连接。');
                 return;
             }
-            const matches = await current(turn.headers);
-            if (closed || pending !== turn || signal.aborted || p.isStopped || p.isFinished) return;
-            if (!matches || (manual && (!result.text || !result.text.startsWith(p.result || '')))) {
-                if (manual) toastr.warning('聊天位置或正文已变化，已取消恢复。');
-                return;
-            }
             if (!manual) {
-                shown = turn;
-                show(true);
+                if (!await current(turn.headers) || stale()) return;
+                result = await lookup('recover');
+                if (stale()) return;
+            }
+            const matches = await current(turn.headers);
+            if (stale()) return;
+            if (!matches || !safe(result) || typeof result.text !== 'string'
+                || !result.text.trim() || !result.text.startsWith(p.result || '')) {
+                turn.blocked = true;
+                if (manual) toastr.warning('聊天位置或正文已变化，已取消恢复。');
                 return;
             }
             turn.resolve({ text: result.text });
             close();
             transport.abort();
             if (result.status === 'length') toastr.warning('已恢复到模型输出上限，内容可能不完整。');
+            else if (!manual) globalThis.toastr?.info('中转已完成，已自动恢复本次回复。');
         } catch {
             if (manual && !closed) toastr.warning('无法读取中转缓存，已保留原连接。');
         } finally {
@@ -147,13 +163,14 @@ export function watchStream(run, current, show, onClose) {
 
     async function poll() {
         if (closed) return;
-        if (!document.hidden && pending && Date.now() - pending.since >= idle) await check(false);
-        if (!closed) timer = setTimeout(poll, 5000);
+        const remaining = pending ? idle - (Date.now() - pending.since) : 0;
+        if (!document.hidden && pending && remaining <= 0) await check(false);
+        if (!closed) timer = setTimeout(poll, remaining > 0 ? remaining : 5000);
     }
 
     signal.addEventListener('abort', stop, { once: true });
     // Older hosts may use another request API. Leave those requests untouched.
     timer = setTimeout(close, 5000);
     window.fetch = intercept;
-    return { close, resume: () => check(true), get visible() { return !!shown; } };
+    return { close, resume: () => check(true) };
 }

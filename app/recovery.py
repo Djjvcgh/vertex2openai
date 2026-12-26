@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from auth import get_api_key
+from models import TEXT_TOOLS
 import config
 
 router = APIRouter(prefix="/v1/replies")
@@ -18,7 +19,6 @@ LOCAL = {"localhost", "127.0.0.1", "::1"}
 TTL = 600
 LIMIT = 3
 MAX_BYTES = 128 * 1024
-TEXT_TOOLS = {"corridor_submit_story", "output_everything_here"}
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -38,7 +38,7 @@ def check_local(request):
 
 
 class Capture:
-    def __init__(self, record, token, reader=None):
+    def __init__(self, record, token, reader, payload):
         self.id = secrets.token_hex(12)
         self.model = record.model
         self.time = record.time
@@ -46,7 +46,8 @@ class Capture:
         self.reader = reader
         self.data = bytearray()
         self.tool = None
-        self.text_only = True
+        self.expected_tool = payload.text_output_tool() if reader else None
+        self.text_only = payload.n in (None, 1)
         self.clipped = self.detached = self.stopped = False
         self.cancel = self.timer = None
 
@@ -74,18 +75,29 @@ class Capture:
 
     def observe(self, delta):
         # Only visible assistant text and the two known single-content tools.
-        if (delta.get("tool_calls") or delta.get("function_call") or delta.get("images")
-                or delta.get("audio") or not isinstance(delta.get("content") or "", str)):
+        calls = delta.get("tool_calls") or []
+        if (delta.get("function_call") or delta.get("images") or delta.get("audio")
+                or not isinstance(delta.get("content") or "", str)
+                or (delta.get("content") and (calls or self.tool))):
             self.text_only = False
-        for call in delta.get("tool_calls") or []:
+        for call in calls:
             if call.get("index", 0) != 0:
+                self.text_only = False
                 continue
             fn = call.get("function") or {}
-            if fn.get("name") in TEXT_TOOLS and not self.tool:
-                self.tool = fn["name"]
+            name = fn.get("name")
+            # Only the initial frame can open a call. Later frames may only
+            # continue its argument string, never start another call.
+            if (call.get("type", "function") != "function" or not self.expected_tool
+                    or (not self.tool and (name != self.expected_tool or self.data))
+                    or (self.tool and (name or call.get("id")))
+                    or not isinstance(fn.get("arguments", ""), str)):
+                self.text_only = False
+            if isinstance(name, str) and name in TEXT_TOOLS and not self.tool:
+                self.tool = name
                 self.data.clear()
                 self.clipped = False
-            if self.tool and (fn.get("name") or self.tool) == self.tool:
+            if self.tool and (name or self.tool) == self.tool:
                 self.append(fn.get("arguments"))
         if not self.tool:
             self.append(delta.get("content"))
@@ -96,8 +108,12 @@ class Capture:
             self.data = self.data.decode("utf-8", "ignore").encode()
         if self.tool:
             try:
-                content = json.loads(self.data).get("content")
+                args = json.loads(self.data)
+                content = args.get("content")
+                if list(args) != ["content"]:
+                    self.text_only = False
             except (ValueError, AttributeError, RecursionError):
+                self.text_only = False
                 content = None
                 if self.data.startswith((b'{"content":"', b'{"content": "')):
                     # A truncated tool string can end within a JSON escape.
@@ -128,10 +144,10 @@ class Store:
             self.pending.popitem(last=False)
         return token, reader
 
-    def begin(self, request, record, stream):
+    def begin(self, request, record, payload):
         if not enabled(request):
             return
-        token = request.headers.get("x-vertex-run") if stream else None
+        token = request.headers.get("x-vertex-run") if payload.stream else None
         reader = None
         if token:
             expiry, reader = self.pending.pop(token, (None, None))
@@ -141,7 +157,7 @@ class Store:
                 token = reader = None
         if len(self.active) >= LIMIT:
             return
-        record.capture = item = Capture(record, token, reader)
+        record.capture = item = Capture(record, token, reader, payload)
         self.active[item.id] = item
 
     def finish(self, item, status):
@@ -217,6 +233,8 @@ def lookup(request, ticket, include_text):
         if item.reader == reader and item.expires > time.monotonic():
             result = dict(status=item.status, clipped=item.clipped,
                           can_resume=item.text_only and not item.clipped and item.status in ("ok", "length"))
+            if item.tool:
+                result["text_tool"] = True
             if include_text:
                 result.update(text=item.data.decode(), model=item.model)
             return JSONResponse(result, headers=NO_STORE)

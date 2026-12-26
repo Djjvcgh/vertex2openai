@@ -28,6 +28,10 @@ eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, async data => {
         const header = { 'X-Vertex-Run': token };
         data.custom_include_headers = yaml.stringify(Array.isArray(extra) ? [...extra, header] : { ...extra, ...header });
         run.token = token;
+        // A text envelope can only be transparent when it was added downstream
+        // of Tavern. Never turn one of Tavern's own function calls into prose.
+        run.allowTextTool = !data.tools?.length && !data.functions?.length && !data.function_call
+            && (!data.tool_choice || data.tool_choice === 'auto') && !data.json_schema && !data.response_format;
         if (/^[a-f0-9]{64}$/.test(ticket)) {
             run.ticket = ticket;
             try {

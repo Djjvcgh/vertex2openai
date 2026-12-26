@@ -417,16 +417,7 @@ def _streaming_text_tool_name(request: OpenAIRequest, model: str) -> Optional[st
     choice = request.tool_choice
     if not isinstance(choice, dict) or choice.get("type") != "function":
         return None
-    name = choice.get("function", {}).get("name")
-    if name not in ("corridor_submit_story", "output_everything_here"):
-        return None
-    for tool in request.tools or []:
-        func = tool.get("function") or {}
-        if tool.get("type") == "function" and func.get("name") == name:
-            props = (func.get("parameters") or {}).get("properties") or {}
-            if list(props) == ["content"] and props["content"].get("type") == "string":
-                return name
-    return None
+    return request.text_output_tool()
 
 
 async def execute_gemini_call(

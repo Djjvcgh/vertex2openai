@@ -258,7 +258,7 @@ async def _with_reconnects(fastapi_request, record, call, *, express_round=None,
 async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api_key: str = Depends(get_api_key)):
     record = metrics.begin(request.model) or metrics.Record()
     record.disconnect_limit = app_config.DISCONNECT_LIMIT
-    recovery.store.begin(fastapi_request, record, request.stream)
+    recovery.store.begin(fastapi_request, record, request)
     fastapi_request.state.live = bool(request.stream)
 
     async def open_response():

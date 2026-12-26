@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from auth import get_api_key
+from models import TEXT_TOOLS
 from diagnostics import GUIDE, error_status
 import recovery
 
@@ -156,6 +157,8 @@ class Record:
             if self.capture:
                 if choice.get("index", 0) == 0:
                     self.capture.observe(delta)
+                    if finish in ("tool_calls", "function_call") and not self.capture.tool:
+                        self.capture.text_only = False
                 else:
                     self.capture.text_only = False
             if self.first is not None:
@@ -167,7 +170,7 @@ class Record:
                 args = fn.get("arguments")
                 if not args:
                     continue
-                if self.tool in ("corridor_submit_story", "output_everything_here"):
+                if self.tool in TEXT_TOOLS:
                     if args.startswith("{"):
                         try:
                             text = json.loads(args).get("content")

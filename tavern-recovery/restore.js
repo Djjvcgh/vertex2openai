@@ -127,12 +127,7 @@ export async function remember(run, stillActive) {
         return processor.messageId === index && isReply(m) && +new Date(m.gen_started) === started
             && (m.swipe_id ?? 0) === (row.swipe ?? 0);
     };
-    live = watchStream(run, current, visible => {
-        display++;
-        if (!button.isConnected) document.querySelector('#send_form')?.prepend(button);
-        button.textContent = '回复已生成 · 点击恢复';
-        button.style.display = visible ? 'flex' : 'none';
-    }, () => {
+    live = watchStream(run, current, () => {
         if (live === run.live) live = undefined;
         run.live = undefined;
     });
@@ -175,7 +170,7 @@ function delivered(row, m) {
 }
 
 async function refresh() {
-    if (busy || live?.visible) return;
+    if (busy) return;
     const version = ++display;
     button.style.display = 'none';
     if (!button.isConnected) document.querySelector('#send_form')?.prepend(button);
