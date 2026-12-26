@@ -7,7 +7,7 @@ export function watchStream(run, current, onClose) {
     if (!signal || signal.aborted || typeof p.generate !== 'function') return;
     const transport = new AbortController();
     const originalFetch = window.fetch, generate = p.generate;
-    let pending, timer, checking, closed = false;
+    let pending, timer, checking, hidden, wake = false, closed = false;
 
     function unhook() {
         if (window.fetch === intercept) window.fetch = originalFetch;
@@ -19,6 +19,7 @@ export function watchStream(run, current, onClose) {
         closed = true;
         unhook();
         clearTimeout(timer);
+        document.removeEventListener('visibilitychange', visibilityChanged);
         signal.removeEventListener('abort', stop);
         onClose();
     }
@@ -35,8 +36,10 @@ export function watchStream(run, current, onClose) {
         if (closed) return { value: await promise };
         try {
             return await new Promise((resolve, reject) => {
-                pending = { resolve, headers, since: Date.now() };
+                pending = { resolve, headers, due: Date.now() + idle };
                 promise.then(value => resolve({ value }), reject);
+                // A foreground transition can fall between two iterator reads.
+                if (timer === undefined && !hidden) poll();
             });
         } finally {
             pending = undefined;
@@ -53,7 +56,9 @@ export function watchStream(run, current, onClose) {
         }
         unhook();
         clearTimeout(timer);
-        timer = setTimeout(poll, idle);
+        timer = undefined;
+        hidden = document.hidden;
+        document.addEventListener('visibilitychange', visibilityChanged);
         try {
             const combined = AbortSignal.any?.([signal, transport.signal]) ?? transport.signal;
             const request = originalFetch.call(this, input, { ...options, signal: combined });
@@ -121,7 +126,7 @@ export function watchStream(run, current, onClose) {
         if (closed || !turn || checking || (!manual && turn.blocked)) return;
         const stale = () => closed || pending !== turn || signal.aborted || p.isStopped || p.isFinished
             || (!manual && document.hidden);
-        checking = true;
+        checking = turn;
         try {
             // While waiting or retrying, poll metadata only. Revalidate both
             // the pending read and the chat after downloading the final text.
@@ -157,15 +162,30 @@ export function watchStream(run, current, onClose) {
         } catch {
             if (manual && !closed) toastr.warning('无法读取中转缓存，已保留原连接。');
         } finally {
-            checking = false;
+            checking = undefined;
+            if (wake && pending && !closed) poll();
         }
     }
 
-    async function poll() {
-        if (closed) return;
-        const remaining = pending ? idle - (Date.now() - pending.since) : 0;
-        if (!document.hidden && pending && remaining <= 0) await check(false);
-        if (!closed) timer = setTimeout(poll, remaining > 0 ? remaining : 5000);
+    function visibilityChanged() {
+        if (hidden === document.hidden) return;
+        hidden = document.hidden;
+        wake = !hidden;
+        poll();
+    }
+
+    function poll() {
+        clearTimeout(timer);
+        timer = undefined;
+        if (closed || document.hidden || !pending) return;
+        // Share an in-flight check for this read. If it belongs to an older
+        // read, its finally block will pick up the foreground request.
+        if (wake && checking && checking !== pending) return;
+        if (wake) pending.due = 0;
+        wake = false;
+        const remaining = pending.due - Date.now();
+        timer = setTimeout(poll, remaining > 0 ? remaining : 5000);
+        if (remaining <= 0) void check(false);
     }
 
     signal.addEventListener('abort', stop, { once: true });
