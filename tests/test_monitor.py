@@ -19,6 +19,7 @@ import auth
 import config
 import limits
 import metrics
+import recovery
 from main import app
 from routes import chat_api
 
@@ -49,12 +50,13 @@ def event(part, finish=None, count=None):
     return data
 
 
-class MonitorTests(unittest.IsolatedAsyncioTestCase):
+class MonitorFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.history = metrics.History()
         for module, attr, value in (
+            (recovery, "store", recovery.Store()), (config, "REPLY_CACHE", True), (config, "HUGGINGFACE", False),
             (auth, "API_KEY", "test-secret"), (auth, "HUGGINGFACE", False),
             (metrics, "history", self.history), (config, "ROUNDROBIN", True),
             (config, "FAKE_STREAMING_ENABLED", False), (config, "RETRY_429_ROUNDS", 3),
@@ -74,6 +76,8 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         payload = dict(model="[EXPRESS] " + model, messages=[dict(role="user", content="private-message")], stream=True)
         return await self.http.post("/v1/chat/completions", json={**payload, **options}, headers=self.headers)
 
+
+class MonitorTests(MonitorFixture):
     async def test_dashboard_is_served_without_exposing_stats(self):
         page = await self.http.get("/dashboard")
         self.assertEqual(page.status_code, 200)

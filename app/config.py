@@ -28,6 +28,8 @@ FAKE_STREAMING_ENABLED = os.environ.get("FAKE_STREAMING", "false").lower() == "t
 FAKE_STREAMING_INTERVAL_SECONDS = float(os.environ.get("FAKE_STREAMING_INTERVAL", "1.0"))
 SSE_HEARTBEAT_SECONDS = max(0.0, float(os.environ.get("SSE_HEARTBEAT_SECONDS", "10")))
 TAVERN_STREAM_ALERTS = os.environ.get("TAVERN_STREAM_ALERTS", "true").lower() == "true"
+REPLY_CACHE = os.environ.get("REPLY_CACHE", "true").lower() == "true" and os.environ.get(
+    "HOST", "127.0.0.1") in ("127.0.0.1", "::1", "localhost")
 
 # URL for the remote JSON file containing model lists
 MODELS_CONFIG_URL = os.environ.get("MODELS_CONFIG_URL", "https://raw.githubusercontent.com/gzzhongqi/vertex2openai/refs/heads/main/vertexModels.json")

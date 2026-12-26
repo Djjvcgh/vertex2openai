@@ -1,0 +1,10 @@
+{
+    "display_name": "Vertex 中转 · 意外断线恢复",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "author": "vertex2openai",
+    "version": "1.0.0",
+    "homePage": "https://github.com/Djjvcgh/vertex2openai"
+}

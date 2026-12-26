@@ -13,6 +13,27 @@ This service acts as a compatibility layer, providing an OpenAI-compatible API i
 
 The codebase is designed with modularity and maintainability in mind, located primarily within the [`app/`](app/) directory.
 
+## 手机找回回复
+
+同一台手机上运行酒馆和中转时，在浏览器打开 [中转面板](http://127.0.0.1:8050/dashboard)，用酒馆连接中转的 `API_KEY` 登录。在「找回回复」中点「查看 / 复制」即可取回正文，也可随时删除。中转不会自动把内容插回聊天或重发请求。
+
+**第一次启用意外断线后继续生成**，先在中转的 Termux 窗口按 Ctrl+C，再执行以下命令。
+
+```bash
+cd ~/vertex2openai
+git pull --ff-only origin main
+bash install_tavern.sh
+bash start_termux.sh
+```
+
+安装脚本会在本机酒馆的全局第三方扩展目录创建指向本项目 `tavern-recovery` 的符号链接，不改酒馆源码或已有脚本。如果没找到酒馆，可指定安装路径，如 `bash install_tavern.sh ~/SillyTavern`。后续更新只需拉取项目并重启中转、刷新酒馆。
+
+1. **刷新酒馆页面**，通过本机地址打开酒馆，选择 Chat Completion 的自定义接口，地址为 `http://127.0.0.1:8050/v1`，启用流式。端口按实际配置填写。生成时面板出现「已连接酒馆停止按钮」即表示本次请求已关联。
+2. 点击酒馆的停止按钮时，扩展单独通知中转取消该次请求，包括重试等待，不留这次的缓存。未安装扩展、浏览器无法建立关联或暂存名额已满时，流式连接断开即取消。仅凭 HTTP 断线无法识别用户意图。
+3. 已关联的请求在页面刷新或意外断开后，会在后台继续原来的生成和重试，最多再运行 10 分钟，可能继续产生上游费用。面板可点「停止后台生成」。若本机停止通知无法送达，也可能进入后台，请在面板检查。上游断流只能找回已收到的部分。Termux 被系统终止或中转重启会清空暂存。
+
+**容量与隐私**　限本机回环地址和单进程使用，默认开启。最近 3 条完成的回复各保留 10 分钟，另有最多 3 条生成中的缓冲区，每条最多 128 KiB，超过时仅暂存前段并标注，正常输出不受影响。保留第一条候选回复的正文或兼容的单字段文本工具内容，不保存输入、思考和其他工具参数。面板平时只轮询摘要，正文按需读取，统计文件不含正文。共用本机中转密码的人都能查看暂存，请勿共享密码或通过反向代理公开面板。多用户环境建议在 `config.env` 设 `REPLY_CACHE=false` 并重启，关闭暂存和后台生成。
+
 ## 手机监控面板
 
 在 Termux 项目目录运行 `bash start_termux.sh`，用同一台手机的浏览器打开 [中转监控](http://127.0.0.1:8050/dashboard)。如果改过端口，使用启动时显示的地址。用酒馆连接中转的 `API_KEY` 登录，Google 的 Key 留在服务端。原有的 `/` 健康检查和 `/v1` 接口保持不变。

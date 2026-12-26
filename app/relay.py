@@ -111,6 +111,7 @@ class LiveResponse(Response):
         last_send = time.monotonic()
         lock = asyncio.Lock()
         record = metrics.current.get()
+        item = record.capture if record else None
 
         async def write(body, more=True):
             nonlocal started, last_send
@@ -129,6 +130,8 @@ class LiveResponse(Response):
                 await asyncio.sleep(max(0, last_send + interval - time.monotonic()))
                 async with lock:
                     if finished:
+                        return
+                    if item and item.detached:
                         return
                     if time.monotonic() - last_send >= interval:
                         await write(b": keep-alive\n\n")
@@ -149,10 +152,13 @@ class LiveResponse(Response):
         async def watch_disconnect():
             while True:
                 if (await receive())["type"] == "http.disconnect":
-                    tasks.cancel_scope.cancel()
+                    if not finished and not (item and item.disconnect()):
+                        tasks.cancel_scope.cancel()
                     return
 
         async with anyio.create_task_group() as tasks:
+            if item:
+                item.cancel = tasks.cancel_scope.cancel
             tasks.start_soon(watch_disconnect)
             if interval > 0:
                 tasks.start_soon(heartbeat)
@@ -190,3 +196,13 @@ class LiveResponse(Response):
                         finally:
                             if result.background:
                                 await result.background()
+        # The explicit stop can beat the client's socket close. End that HTTP
+        # response as well, without sending a second set of headers.
+        if item and item.stopped and not item.detached and not finished:
+            try:
+                if started:
+                    await write(b"data: [DONE]\n\n", False)
+                else:
+                    await Response(status_code=499)(scope, receive, send)
+            except OSError:
+                pass

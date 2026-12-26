@@ -1,4 +1,4 @@
-"""Bounded, per-process request history. Never keep prompts, output, headers or error text."""
+"""Bounded request statistics. Reply buffers stay separate from the history file."""
 import asyncio
 import json
 import logging
@@ -8,11 +8,12 @@ from collections import deque
 from contextvars import ContextVar
 from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from auth import get_api_key
 from diagnostics import GUIDE, error_status
+import recovery
 
 LIMIT = 200
 current = ContextVar("chat_stats", default=None)
@@ -88,6 +89,7 @@ class Record:
         self.disconnect_limit = None
         self.round_limit = self.next_round = self.retry_at = self.wait_code = None
         self.tool = ""
+        self.capture = None
 
     def begin_wait(self, next_round, delay, code):
         self.wait_start = time.monotonic()
@@ -113,6 +115,10 @@ class Record:
                        wait_code=self.wait_code, disconnect_limit=self.disconnect_limit,
                        delay_ms=round((self.retry_at - self.wait_start) * 1000) if waiting else None,
                        retry_in_ms=max(0, round((self.retry_at - now) * 1000)) if waiting else None)
+        if status is None and self.capture:
+            row.update(linked=bool(self.capture.token), detached=self.capture.detached)
+            if self.capture.detached:
+                row["background_id"] = self.capture.id
         return row
 
     def usage(self, value):
@@ -124,7 +130,7 @@ class Record:
         # Both streaming adapters emit exactly one complete SSE event per yield.
         if not body or body.startswith(b":") or body == b"data: [DONE]\n\n":
             return
-        if self.first is not None and b'"finish_reason": null' in body and b'"usage"' not in body:
+        if (not self.capture or self.capture.clipped) and self.first is not None and b'"finish_reason": null' in body and b'"usage"' not in body:
             return
         payload = json.loads(body[5:] if body.startswith(b"data:") else body)
         if payload.get("interrupted") == "upstream_disconnect":
@@ -146,9 +152,11 @@ class Record:
             finish = choice.get("finish_reason")
             if finish and self.reason is None:
                 self.reason = finish
+            delta = choice.get("delta") or choice.get("message") or {}
+            if self.capture and choice.get("index", 0) == 0:
+                self.capture.observe(delta)
             if self.first is not None:
                 continue
-            delta = choice.get("delta") or choice.get("message") or {}
             text = delta.get("content")
             for call in delta.get("tool_calls") or []:
                 fn = call.get("function") or {}
@@ -228,7 +236,14 @@ class ChatMetrics:
                     record.observe(event.get("body", b""), code)
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass  # Unexpected payloads must never break delivery.
-            await send(event)
+            item = record.capture
+            if not item or not item.detached:
+                try:
+                    await send(event)
+                except OSError:
+                    # ASGI may report a failed send before http.disconnect.
+                    if not item or not item.disconnect():
+                        raise
             if event["type"] == "http.response.body" and not event.get("more_body"):
                 complete = True
                 record.end = time.monotonic()
@@ -244,7 +259,12 @@ class ChatMetrics:
         finally:
             current.reset(token)
             if record.model:
-                history.finish(record, record.outcome(code, complete))
+                item = record.capture
+                status = "cancelled" if item and item.stopped else record.outcome(code, complete)
+                if item:
+                    record.capture = None
+                    recovery.store.finish(item, status)
+                history.finish(record, status)
 
 
 def begin(model):
@@ -264,9 +284,11 @@ async def dashboard():
 
 
 @router.get("/v1/stats")
-async def stats(since: str = "", key=Depends(get_api_key)):
+async def stats(request: Request, since: str = "", key=Depends(get_api_key)):
     payload = {"active": [r.snapshot() for r in sorted(history.active, key=lambda r: r.start)],
                "revision": history.revision, "limit": LIMIT, "persistent": bool(history.path)}
+    if recovery.enabled(request):
+        payload["replies"] = recovery.store.summaries()
     if since != history.revision:
         payload["recent"] = list(reversed(history.rows))
     if not since:

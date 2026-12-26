@@ -24,6 +24,16 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 #active .advice{margin-top:7px;padding:0;background:none}
 #latest:not(:empty){margin-bottom:12px;border-left:3px solid #df923a;padding:10px 13px}
 #latest:empty{display:none}
+#replies{margin:0 0 14px;padding:12px 16px}
+#replies summary{font-size:14px;font-weight:600;color:var(--ink)}
+#replyList article{padding-top:10px;margin-top:10px;border-top:1px solid var(--line)}
+#replyList strong{color:var(--ink);overflow-wrap:anywhere}
+#replyList button,#active button{font-size:13px;padding:5px 10px;min-height:34px}
+#replyList .open{color:var(--teal);font-weight:600}
+#reader{width:min(560px,94vw);border:1px solid var(--line);border-radius:14px;color:var(--ink);padding:16px}
+#reader::backdrop{background:#12223988}
+#replyText{width:100%;height:46vh;resize:vertical;font:15px/1.7 system-ui;color:var(--ink);border:1px solid var(--line);border-radius:8px;margin:12px 0;padding:10px}
+#active button{margin-top:8px;color:#a34229}
 .line{display:grid;grid-template-columns:1.1fr 2.35fr .95fr .82fr .82fr 1fr .8fr 1fr;gap:8px;align-items:center;padding:13px 0;border-bottom:1px solid #ebeff3;font-size:13px}.line:last-child{border:0}.line>span:nth-child(n+4){text-align:right}.line .name{word-break:break-word;font-weight:550}.line small{display:block}.head{color:var(--sub);font-size:12px;margin-top:10px}.tag{font-size:12px;justify-self:start;padding:3px 9px;border-radius:6px;color:#a34229;background:#fff0e9}.ok{color:var(--teal);background:#e3f6f0}.cancelled{color:#5f6e83;background:#edf1f5}.limited{color:var(--amber);font-weight:bold}.blank{text-align:center;color:var(--sub);padding:35px 0}#more{margin:14px auto 0;display:block}details{margin:16px 0 32px}summary{cursor:pointer}details p{margin:7px 0}
 @media(max-width:760px){.wrap{width:calc(100% - 28px)}header .wrap{height:55px;gap:7px}header b{font-size:15px}header button{font-size:12px;padding:4px 9px;min-height:32px}.tools{margin:17px 0 12px}.tools .row{width:100%;gap:7px}h1{font-size:21px}#model{flex:1;max-width:none}.panel{padding:14px;border-radius:12px}.kpis,.split{gap:9px;margin-bottom:9px}.kpis{grid-template-columns:1fr 1fr}.kpis article:first-child{padding-top:12px}.kpis b{font-size:clamp(20px,6vw,28px);margin:4px 0}.split{grid-template-columns:1fr}#chart{height:122px}.line{grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 3px;padding:14px 0;font-size:12px}.line.head{display:none}.line .name{grid-column:1/4;grid-row:1}.line>span:first-child{grid-column:1/4;grid-row:2;font-size:11px;color:var(--sub);margin-top:-8px}.line>span:first-child small{display:inline;margin-left:6px}.line .tag{grid-column:4/6;grid-row:1/3;justify-self:end}.line>span:nth-child(n+4){text-align:left;overflow-wrap:anywhere}.line>span:nth-child(n+4):before{display:block;content:attr(data-title);font-size:11px;color:var(--sub);font-weight:400}.line>span:last-child{text-align:right}.legend i{margin-left:6px}#signal{font-size:11px}}
 </style>
@@ -43,6 +53,17 @@ button,select,input{font:inherit;color:inherit;padding:7px 12px;background:white
 <select id="range" aria-label="统计范围"><option value="20">最近 20 次</option><option value="50" selected>最近 50 次</option><option value="200">最近 200 次</option></select>
 <button id="refresh" aria-label="立即刷新" title="立即刷新"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/></svg></button></div></div>
 <p id="warn" role="alert"></p><div id="active"></div><p class="advice" id="latest" role="status"></p>
+<details id="replies" class="panel" hidden>
+<summary id="replyCount">找回回复</summary>
+<p>本机内存暂存最近 3 条回复，完成 10 分钟后删除。只有打开时才加载正文。持有本机中转访问密码的人均可查看。</p>
+<div id="replyList"></div>
+</details>
+<dialog id="reader">
+<div class="row between"><h2>找回回复</h2><button id="closeReader">关闭</button></div>
+<p id="replyInfo" class="sub"></p>
+<textarea readonly id="replyText" aria-label="回复正文" autocomplete="off" spellcheck="false"></textarea>
+<div class="row between"><small role="status" id="copyStatus"></small><button id="copyReply">复制全文</button></div>
+</dialog>
 <div id="kpis" class="kpis"></div>
 <div class="split">
 <section class="panel"><div class="row between"><h2>耗时趋势</h2><small class="legend"><i></i>首字前<i></i>输出阶段<i></i>遇到 429</small></div>
@@ -72,6 +93,53 @@ const status=r=>({ok:r.disconnects?"断连恢复":"成功",cancelled:"已取消"
 const advice=r=>data.guide?.[r.status]?.[1]||(/^[45]\d\d$/.test(r.status)?"核对请求和服务配置后重试。":"");
 function add(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
 let password="",data,rows=[],limit=10,index=-1,timer,controller,ticker,synced=0;
+let reading,expiry;
+function clearReply(){
+ clearTimeout(expiry);reading=null;$("replyText").value="";$("replyInfo").textContent=$("copyStatus").textContent="";
+}
+function closeReply(){clearReply();$("reader").close()}
+$("closeReader").onclick=closeReply;
+$("reader").onclose=clearReply;
+$("copyReply").onclick=async()=>{
+ try{await navigator.clipboard.writeText($("replyText").value);$("copyStatus").textContent="已复制"}
+ catch{$("replyText").focus();$("replyText").select();$("copyStatus").textContent="已选中正文，请长按复制"}
+};
+async function replyAction(row,remove=false){
+ if(!remove)reading=row.id;
+ const session=password,deadline=synced+row.remaining_ms;
+ try{
+   const res=await fetch("/v1/replies/"+encodeURIComponent(row.id),{method:remove?"DELETE":"GET",headers:{Authorization:"Bearer "+session},cache:"no-store"});
+   if(!password||password!==session)return;
+   if(!res.ok)throw Error();
+   if(remove){if(reading===row.id)closeReply();load();return}
+   const text=await res.text();
+   if(reading!==row.id||!password||performance.now()>=deadline)return;
+   $("replyInfo").textContent=time(row.time)+" · "+replyLabel(row);
+   $("replyText").value=text;$("copyReply").textContent=row.clipped?"复制已存部分":"复制全文";
+   $("reader").showModal();expiry=setTimeout(closeReply,deadline-performance.now())
+ }catch{if(password)$("warn").textContent="操作失败，请检查连接或刷新确认回复是否过期。"}
+}
+const replyLabel=r=>(r.detached?"后台 · ":"")+(r.status==="ok"?"已完成":status(r))+(r.clipped?" · 仅存前段":"");
+function renderReplies(){
+ const list=$("replyList"),entries=data.replies||[];
+ $("replies").hidden=!data.replies;
+ if(reading&&!entries.some(r=>r.id===reading))closeReply();
+ $("replyCount").textContent="找回回复 · "+entries.length+" / 3"+(entries.some(r=>r.detached)?"　含后台回复":"");
+ const key=entries.map(r=>r.id+":"+Math.ceil(r.remaining_ms/60000)).join(",");
+ if(list.dataset.key===key)return;
+ list.dataset.key=key;list.replaceChildren();
+ if(!entries.length)add(list,"p","暂无可找回的回复");
+ for(const r of entries){
+   const box=add(list,"article"),head=add(box,"div",null,"row between");
+   add(head,"strong",time(r.time)+" · "+name(r.model));
+   add(head,"span",replyLabel(r),"tag "+(r.status==="ok"&&!r.clipped?"ok":""));
+   const actions=add(box,"div",null,"row between");
+   add(actions,"small","约 "+Math.ceil(r.remaining_ms/60000)+" 分钟后清除");
+   const buttons=add(actions,"div",null,"row");
+   add(buttons,"button","删除").onclick=()=>{if(confirm("删除这条暂存回复？"))replyAction(r,true)};
+   add(buttons,"button","查看 / 复制","open").onclick=()=>replyAction(data.replies.find(item=>item.id===r.id));
+ }
+}
 function renderActive(){
  clearInterval(ticker);
  const area=$("active"),clocks=[];
@@ -94,6 +162,10 @@ function renderActive(){
      add(phase,"span",r.first==null?"等待首字":"正在输出 · 首字 "+sec(r.first));
    }
    const note=add(box,"small");
+   if(r.detached){
+     add(box,"p","酒馆连接已断开，中转正在后台生成。完成后可在「找回回复」中查看。","advice");
+     add(box,"button","停止后台生成").onclick=()=>replyAction({id:r.background_id},true);
+   }else if(r.linked)add(box,"p","已连接酒馆停止按钮 · 意外断线可后台生成","sub");
    if(waiting&&r.wait_code===502){
      add(box,"p","正在自动重连。若反复断连，可先在酒馆停止生成，更换代理节点后重试。","advice");
    }
@@ -188,6 +260,7 @@ window.addEventListener("resize",draw);
 for(const id of ["range","model"])$(id).onchange=()=>{limit=10;index=-1;render()};
 $("more").onclick=()=>{limit+=20;table()};
 function lock(){
+ closeReply();$("replyList").replaceChildren();delete $("replyList").dataset.key;
  clearInterval(ticker);
  clearTimeout(timer);controller?.abort();password="";data=null;rows=[];$("key").value="";$("board").hidden=$("lock").hidden=true;$("gate").hidden=false;
  for(const id of ["active","latest","kpis","models","logs","model","detail","warn","summary","recover"])$(id).replaceChildren();
@@ -206,6 +279,7 @@ async function load(){
    const next=await res.json();if(!password)return;
    const full=next.recent!=null||next.active.length!==data?.active.length||next.active.some((r,i)=>r.model!==data.active[i].model);
    data={...data,...next};synced=performance.now();
+   renderReplies();
    $("gate").hidden=true;$("key").value="";$("board").hidden=$("lock").hidden=false;
    $("signal").textContent=time(Date.now())+" 更新";$("signal").className="live";$("warn").textContent=$("bad").textContent="";
    if(full)render();else renderActive()
