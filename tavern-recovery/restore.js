@@ -1,6 +1,7 @@
 import { eventSource, event_types as events } from '/scripts/events.js';
 import { getCurrentUserHandle } from '/scripts/user.js';
 import { cleanUpMessage, isGenerating } from '/script.js';
+import { watchStream } from './live.js';
 
 const context = () => globalThis.SillyTavern.getContext();
 const key = 'vertex-recovery.v1';
@@ -11,7 +12,7 @@ button.className = 'menu_button';
 button.style.cssText = 'display:none;align-items:center;justify-content:center;flex:0 0 100%;margin:4px auto;min-height:34px;padding:5px';
 button.id = 'vertex-recover';
 let epoch = 0, display = 0, previous, busy = false, purgeTimer;
-let pending, lastReceive = 0;
+let pending, live, lastReceive = 0;
 
 // Tavern also emits MESSAGE_RECEIVED on streaming errors, even when ENDED
 // reports failure. Record that separately from a successfully delivered reply.
@@ -82,6 +83,7 @@ eventSource.on(events.GENERATION_STARTED, async (type, options, dryRun) => {
 
 export async function remember(run, stillActive) {
     const c = context(), processor = c.streamingProcessor, identity = room(c);
+    const generation = epoch;
     if (!processor || processor !== run.processor || !identity || ['impersonate', 'quiet'].includes(processor.type)) return;
     const mode = processor.type || 'normal';
     const index = c.chat.length - Number(mode === 'swipe' || mode === 'continue');
@@ -106,11 +108,35 @@ export async function remember(run, stillActive) {
     } else if (mode === 'regenerate') {
         row.previous = previous;
     }
-    if (!stillActive() || identity !== room(context())) return;
+    if (!stillActive() || generation !== epoch || identity !== room(context())) return;
     // Once a new generation starts in this slot, never fall back to a stale one.
     store([row, ...entries().filter(r => r.room !== row.room || r.index !== index)].slice(0, 6));
     pending = { ticket: row.ticket, index, started };
     eventSource.makeFirst?.(events.MESSAGE_RECEIVED, trackReceive);
+    live?.close();
+    const chat = c.chat;
+    const current = async headers => {
+        const match = await currentEntry(context());
+        const now = context(), m = now.chat[index];
+        if (!stillActive() || generation !== epoch || now.streamingProcessor !== processor
+            || now.chat !== chat || identity !== room(now) || match?.ticket !== row.ticket
+            || match.received || match.applied || match.notified || !isGenerating()
+            || document.querySelector('#curEditTextarea, #chat .edit_textarea')) return false;
+        if (headers) return m === target && (!target || (mode === 'continue'
+            ? (m.swipe_id ?? 0) === row.swipe : m.swipes?.length === row.swipe));
+        return processor.messageId === index && isReply(m) && +new Date(m.gen_started) === started
+            && (m.swipe_id ?? 0) === (row.swipe ?? 0);
+    };
+    live = watchStream(run, current, visible => {
+        display++;
+        if (!button.isConnected) document.querySelector('#send_form')?.prepend(button);
+        button.textContent = '回复已生成 · 点击恢复';
+        button.style.display = visible ? 'flex' : 'none';
+    }, () => {
+        if (live === run.live) live = undefined;
+        run.live = undefined;
+    });
+    run.live = live;
 }
 
 export function forget(ticket) {
@@ -149,7 +175,7 @@ function delivered(row, m) {
 }
 
 async function refresh() {
-    if (busy) return;
+    if (busy || live?.visible) return;
     const version = ++display;
     button.style.display = 'none';
     if (!button.isConnected) document.querySelector('#send_form')?.prepend(button);
@@ -363,6 +389,7 @@ async function applyReply(c, row, result, check) {
 
 async function recover() {
     if (busy) return;
+    if (live && isGenerating()) return live.resume();
     busy = true;
     button.disabled = true;
     button.textContent = '正在找回…';

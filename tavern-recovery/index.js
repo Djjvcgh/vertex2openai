@@ -50,7 +50,14 @@ async function notifyStop(run) {
                 method: 'POST', headers: { 'X-Vertex-Run': run.token }, keepalive: true,
                 credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(2000),
             });
-            if (response.ok || response.status === 404) return;
+            if (response.status === 200 && (await response.json()).status === 'completed') {
+                globalThis.toastr?.info('中转已结束，缓存已保留，可在原聊天点「找回回复」。');
+                return;
+            }
+            if (response.status === 204 || response.status === 404) {
+                if (run.ticket) (await restore)?.forget(run.ticket);
+                return;
+            }
         } catch { /* Retry once if the local socket was interrupted. */ }
     }
     globalThis.toastr?.warning('中转未确认停止，请打开中转面板检查后台任务。');
@@ -59,9 +66,9 @@ async function notifyStop(run) {
 function eventSourceStop() {
     const run = active;
     active = undefined;
+    run?.live?.close();
     if (run?.token) {
         void notifyStop(run);
-        if (run.ticket) void restore.then(ui => ui?.forget(run.ticket));
     }
 }
 eventSource.on(event_types.GENERATION_STOPPED, eventSourceStop);
@@ -70,6 +77,7 @@ eventSource.makeFirst?.(event_types.GENERATION_STOPPED, eventSourceStop);
 // SillyTavern may emit ENDED immediately before STOPPED in the same turn.
 eventSource.on(event_types.GENERATION_ENDED, () => {
     const finished = active;
+    finished?.live?.close();
     const p = finished?.processor;
     if (finished?.ticket && p?.isFinished && !p.isStopped && !p.abortController?.signal.aborted) {
         void restore.then(ui => ui?.received(finished.ticket));

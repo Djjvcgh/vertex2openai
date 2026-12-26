@@ -1,0 +1,159 @@
+// Only watch the pending read of this generation. Never clone the SSE response
+// or retain a second transcript. Tavern's stream frames contain cumulative text.
+const idle = 12000;
+
+export function watchStream(run, current, show, onClose) {
+    const p = run.processor, signal = p.abortController?.signal;
+    if (!signal || signal.aborted || typeof p.generate !== 'function') return;
+    const transport = new AbortController();
+    const originalFetch = window.fetch, generate = p.generate;
+    let pending, timer, checking, shown, closed = false;
+
+    function unhook() {
+        if (window.fetch === intercept) window.fetch = originalFetch;
+        if (p.generate === wrap) p.generate = generate;
+    }
+
+    function close() {
+        if (closed) return;
+        closed = true;
+        unhook();
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        if (shown) show(false);
+        shown = undefined;
+        onClose();
+    }
+
+    function stop() {
+        pending?.resolve({ stopped: true });
+        transport.abort();
+        close();
+    }
+
+    // One resolver per read. If the original read wins during a status check
+    // or download, its identity changes and the stale result cannot be applied.
+    async function read(promise, headers = false) {
+        if (closed) return { value: await promise };
+        try {
+            return await new Promise((resolve, reject) => {
+                pending = { resolve, headers, since: Date.now() };
+                promise.then(value => resolve({ value }), reject);
+            });
+        } finally {
+            pending = undefined;
+            if (shown) show(false);
+            shown = undefined;
+        }
+    }
+
+    // Match exactly one local Tavern POST and remove the hook immediately.
+    // Keep the transport separate so a takeover never aborts Tavern's processor.
+    async function intercept(input, options) {
+        if (closed || window.fetch !== intercept || input !== '/api/backends/chat-completions/generate'
+            || options?.signal !== signal || options.method !== 'POST'
+            || typeof options.body !== 'string' || !options.body.includes(run.token)) {
+            return originalFetch.call(this, input, options);
+        }
+        unhook();
+        clearTimeout(timer);
+        timer = setTimeout(poll, idle);
+        try {
+            const combined = AbortSignal.any?.([signal, transport.signal]) ?? transport.signal;
+            const request = originalFetch.call(this, input, { ...options, signal: combined });
+            const { value, text, stopped } = await read(request, true);
+            if (stopped || signal.aborted) throw signal.reason;
+            if (text) {
+                const chunk = { choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] };
+                return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n',
+                    { headers: { 'Content-Type': 'text/event-stream' } });
+            }
+            if (value.ok && !closed) p.generate = wrap;
+            else close();
+            return value;
+        } catch (error) {
+            close();
+            throw error;
+        }
+    }
+
+    function wrap(...args) {
+        unhook();
+        const source = p.generator;
+        p.generator = async function* () {
+            const iterator = source.call(this);
+            let state;
+            try {
+                while (!signal.aborted) {
+                    const { value, text, stopped } = await read(iterator.next());
+                    if (stopped) return;
+                    if (text) {
+                        if (text !== p.result) yield { text, swipes: [], toolCalls: [], state };
+                        return;
+                    }
+                    if (value.done) return;
+                    state = value.value.state;
+                    yield value.value;
+                }
+            } finally {
+                p.generator = source;
+                close();
+                void iterator.return?.().catch(() => {});
+            }
+        };
+        return generate.apply(this, args);
+    }
+
+    async function check(manual) {
+        const turn = pending;
+        if (closed || !turn || checking || (!manual && shown)) return;
+        checking = true;
+        try {
+            const response = await fetch(run.base + (manual ? 'recover' : 'status'), {
+                method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+                headers: { 'X-Vertex-Read': run.ticket }, signal: AbortSignal.timeout(5000),
+            });
+            const result = response.status === 200 ? await response.json() : null;
+            if (closed || pending !== turn) return;
+            if (response.status === 202) {
+                if (manual) toastr.info('中转仍在生成或等待重试，已保留原连接。');
+                return;
+            }
+            if (!result?.can_resume || p.toolCalls?.length || p.swipes?.length || p.images?.length) {
+                if (manual) toastr.warning('暂无可安全接续的完整正文，已保留原连接。');
+                return;
+            }
+            const matches = await current(turn.headers);
+            if (closed || pending !== turn || signal.aborted || p.isStopped || p.isFinished) return;
+            if (!matches || (manual && (!result.text || !result.text.startsWith(p.result || '')))) {
+                if (manual) toastr.warning('聊天位置或正文已变化，已取消恢复。');
+                return;
+            }
+            if (!manual) {
+                shown = turn;
+                show(true);
+                return;
+            }
+            turn.resolve({ text: result.text });
+            close();
+            transport.abort();
+            if (result.status === 'length') toastr.warning('已恢复到模型输出上限，内容可能不完整。');
+        } catch {
+            if (manual && !closed) toastr.warning('无法读取中转缓存，已保留原连接。');
+        } finally {
+            checking = false;
+        }
+    }
+
+    async function poll() {
+        if (closed) return;
+        if (!document.hidden && pending && Date.now() - pending.since >= idle) await check(false);
+        if (!closed) timer = setTimeout(poll, 5000);
+    }
+
+    signal.addEventListener('abort', stop, { once: true });
+    // Older hosts may use another request API. Leave those requests untouched.
+    timer = setTimeout(close, 5000);
+    window.fetch = intercept;
+    return { close, resume: () => check(true), get visible() { return !!shown; } };
+}

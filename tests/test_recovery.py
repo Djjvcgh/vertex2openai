@@ -70,17 +70,25 @@ class RecoveryTests(MonitorFixture):
         task, resume, _, _ = await self.start_stream(token)
         path = "/v1/replies/recover"
         headers = {**origin, "X-Vertex-Read": ticket}
+        status_path = "/v1/replies/status"
+        self.assertEqual((await self.http.post(status_path, headers=headers)).status_code, 202)
         self.assertEqual((await self.http.post(path, headers=headers)).status_code, 202)
         resume.set()
         await asyncio.wait_for(task, 2)
         response = await self.http.post(path, headers=headers)
         self.assertEqual(response.json()["text"], "onetwo")
+        status = await self.http.post(status_path, headers=headers)
+        self.assertEqual(status.json(), {"status": "ok", "clipped": False, "can_resume": True})
+        self.assertEqual(status.headers["cache-control"], "no-store")
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertNotIn(ticket, json.dumps(await self.stats()))
         for override, status in [({"X-Vertex-Read": token}, 404),
                                  ({"Origin": "http://127.0.0.1:8001"}, 404),
                                  ({"Origin": "https://example.org"}, 403)]:
             self.assertEqual((await self.http.post(path, headers={**headers, **override})).status_code, status)
+            self.assertEqual((await self.http.post(status_path, headers={**headers, **override})).status_code, status)
+        await self.http.post("/v1/replies/stop", headers={"X-Vertex-Run": token})
+        self.assertEqual((await self.http.post(path, headers=headers)).json()["text"], "onetwo")
         info = (await self.stats())["replies"][0]
         await self.http.delete("/v1/replies/" + info["id"], headers=self.headers)
         self.assertEqual((await self.http.post(path, headers=headers)).status_code, 404)
@@ -155,11 +163,58 @@ class RecoveryTests(MonitorFixture):
                 await self.http.post("/v1/replies/stop", headers=self.headers)
                 self.assertEqual((await self.chat()).status_code, 499)
                 self.build.assert_not_called()
+                self.assertFalse(recovery.store.saved)
             else:
                 await self.chat()
-                self.assertEqual(len(recovery.store.saved), 1)
-                await self.http.post("/v1/replies/stop", headers=self.headers)
-            self.assertFalse(recovery.store.saved)
+                item, = recovery.store.saved.values()
+                expires = item.expires
+                for _ in range(2):
+                    response = await self.http.post("/v1/replies/stop", headers=self.headers)
+                    self.assertEqual(response.json(), {"status": "completed"})
+                    self.assertEqual(recovery.store.saved[item.id].data, b"cached")
+                    self.assertEqual(item.expires, expires)
+
+    async def test_stop_after_done_while_sdk_cleanup_is_still_blocked(self):
+        closing, release = asyncio.Event(), asyncio.Event()
+        async def stream(**_):
+            async def chunks():
+                try:
+                    yield types.GenerateContentResponse.model_validate(event({"text": "ready"}, "STOP", 8))
+                finally:
+                    closing.set()
+                    await release.wait()
+            return chunks()
+        client = client_for(event({"text": "ready"}))
+        client.aio.models.generate_content_stream = stream
+        self.build.return_value = client
+        self.headers["X-Vertex-Run"] = await self.prepare()
+        task = asyncio.create_task(self.chat())
+        self.addCleanup(task.cancel)
+        self.addCleanup(release.set)
+        await asyncio.wait_for(closing.wait(), 2)
+        response = await self.http.post("/v1/replies/stop", headers=self.headers)
+        self.assertEqual(response.json(), {"status": "completed"})
+        item, = recovery.store.saved.values()
+        self.assertEqual(item.data, b"ready")
+        release.set()
+        self.assertEqual((await asyncio.wait_for(task, 2)).text.count("[DONE]"), 1)
+        self.assertEqual(list(recovery.store.saved.values()), [item])
+        self.assertEqual(self.history.rows[-1]["status"], "ok")
+
+    async def test_clipped_and_interrupted_streams_are_not_live_resume_candidates(self):
+        origin = {"Origin": "http://localhost:8000"}
+        for interrupted in (False, True):
+            keys = (await self.http.post("/v1/replies/prepare", headers=origin)).json()
+            self.headers["X-Vertex-Run"] = keys["vertex_run"]
+            self.build.return_value = (client_for(event({"text": "part"}), aiohttp.ServerDisconnectedError())
+                                       if interrupted else client_for(event({"text": "too long"}, "STOP")))
+            with patch.object(recovery, "MAX_BYTES", 5):
+                await self.chat()
+            for path in ("status", "recover"):
+                response = await self.http.post("/v1/replies/" + path,
+                    headers={**origin, "X-Vertex-Read": keys["vertex_read"]})
+                self.assertFalse(response.json()["can_resume"])
+                self.assertEqual(response.json()["clipped"], not interrupted)
 
     async def test_fallback_cancel_on_unmarked_disconnect(self):
         for token in (None, "1"*64):

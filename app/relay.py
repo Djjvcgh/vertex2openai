@@ -25,6 +25,15 @@ class IncompleteStream(ConnectionError):
     """The upstream ended without a terminal event."""
 
 
+async def usage_tail(iterator):
+    """After an explicit finish, allow one optional usage frame, never wait for EOF."""
+    try:
+        return await asyncio.wait_for(anext(iterator, None), 0.5)
+    except Exception:
+        # A transport error after the terminal frame cannot invalidate the reply.
+        return None
+
+
 def disconnected(exc):
     # Do not infer transport failures from HTTP 400/429, safety or tool errors.
     for _ in range(8):

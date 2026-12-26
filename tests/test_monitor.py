@@ -19,6 +19,7 @@ import auth
 import config
 import limits
 import metrics
+import openai_handler
 import recovery
 from main import app
 from routes import chat_api
@@ -78,6 +79,52 @@ class MonitorFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class MonitorTests(MonitorFixture):
+    async def test_openai_direct_terminal_with_optional_usage_and_no_eof(self):
+        for has_usage in (True, False):
+            closed = asyncio.Event()
+            async def stream():
+                try:
+                    yield openai_handler.FakeChatCompletionChunk({
+                        "id": "test", "object": "chat.completion.chunk", "created": 1, "model": "test",
+                        "choices": [{"index": 0, "delta": {"content": "ready"}, "finish_reason": "length"}]})
+                    if has_usage:
+                        yield openai_handler.FakeChatCompletionChunk({"choices": [], "usage": {"total_tokens": 19}})
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+            with patch.object(openai_handler, "discover_project_id", new=AsyncMock(return_value="test")), \
+                    patch.object(openai_handler.ExpressClientWrapper, "create", return_value=stream()) as create:
+                response = await asyncio.wait_for(self.chat("gemini-4-carbon-openai"), 2)
+            self.assertTrue(closed.is_set())
+            create.assert_awaited_once()
+            self.assertEqual(response.text.count("[DONE]"), 1)
+            self.assertEqual(response.text.count("ready"), 1)
+            self.assertEqual(response.text.count('"finish_reason": "length"'), 1)
+            self.assertEqual(self.history.rows[-1]["status"], "length")
+            if has_usage:
+                self.assertEqual(self.history.rows[-1]["tokens"], 19)
+
+    async def test_terminal_candidate_does_not_wait_for_transport_close(self):
+        for count in (13, None):
+            closed = asyncio.Event()
+            async def stream(**_):
+                async def chunks():
+                    try:
+                        yield types.GenerateContentResponse.model_validate(event({"text": "ready"}, "STOP", count))
+                        await asyncio.Event().wait()
+                    finally:
+                        closed.set()
+                return chunks()
+            client = client_for(event({"text": "ready"}))
+            client.aio.models.generate_content_stream = stream
+            self.build.return_value = client
+            response = await asyncio.wait_for(self.chat(), 2)
+            self.assertTrue(closed.is_set())
+            self.assertEqual(response.text.count("[DONE]"), 1)
+            self.assertEqual(response.text.count("ready"), 1)
+            self.assertEqual(self.history.rows[-1]["status"], "ok")
+        self.assertEqual(self.build.await_count, 2)
+
     async def test_dashboard_is_served_without_exposing_stats(self):
         page = await self.http.get("/dashboard")
         self.assertEqual(page.status_code, 200)

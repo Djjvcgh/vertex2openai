@@ -153,8 +153,11 @@ class Record:
             if finish and self.reason is None:
                 self.reason = finish
             delta = choice.get("delta") or choice.get("message") or {}
-            if self.capture and choice.get("index", 0) == 0:
-                self.capture.observe(delta)
+            if self.capture:
+                if choice.get("index", 0) == 0:
+                    self.capture.observe(delta)
+                else:
+                    self.capture.text_only = False
             if self.first is not None:
                 continue
             text = delta.get("content")
@@ -237,6 +240,9 @@ class ChatMetrics:
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass  # Unexpected payloads must never break delivery.
             item = record.capture
+            # The browser can stop while send() or SDK cleanup is still pending.
+            if item and item.token and event.get("body") == b"data: [DONE]\n\n":
+                recovery.store.finish(item, record.outcome(code, True))
             if not item or not item.detached:
                 try:
                     await send(event)

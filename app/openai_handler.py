@@ -257,6 +257,7 @@ class OpenAIDirectHandler:
         request: OpenAIRequest
     ) -> AsyncGenerator[str, None]:
         """Generate true streaming response."""
+        stream_response = None
         try:
             # Ensure stream=True is explicitly passed for real streaming
             openai_params_for_stream = {**openai_params, "stream": True}
@@ -270,7 +271,9 @@ class OpenAIDirectHandler:
             chunk_count = 0
             has_sent_content = False
             
-            async for chunk in stream_response:
+            iterator = aiter(stream_response)
+            terminal = None
+            async for chunk in iterator:
                 chunk_count += 1
                 try:
                     chunk_as_dict = chunk.model_dump(exclude_unset=True, exclude_none=True)
@@ -283,6 +286,9 @@ class OpenAIDirectHandler:
                     
                     choices = chunk_as_dict.get('choices')
                     if choices and isinstance(choices, list) and len(choices) > 0:
+                        if len(choices) == 1 and openai_params.get("n", 1) == 1:
+                            # Defer the terminal marker until buffered text is flushed.
+                            terminal = choices[0].pop("finish_reason", None)
                         delta = choices[0].get('delta')
                         if delta and isinstance(delta, dict):
                             # Always remove extra_content if present
@@ -338,6 +344,16 @@ class OpenAIDirectHandler:
                         # Yield chunks without choices too (they might contain metadata)
                         yield f"data: {json.dumps(chunk_as_dict)}\n\n"
 
+                    if terminal:
+                        if not chunk_as_dict.get("usage"):
+                            tail = await relay.usage_tail(iterator)
+                            if tail is not None:
+                                usage = tail.model_dump(exclude_unset=True, exclude_none=True)
+                                if usage.get("usage") and not usage.get("choices"):
+                                    openai_usage(usage)
+                                    yield f"data: {json.dumps(usage)}\n\n"
+                        break
+
                 except Exception as chunk_error:
                     error_msg = f"Error processing OpenAI chunk for {request.model}: {str(chunk_error)}"
                     print(f"ERROR: {error_msg}")
@@ -382,7 +398,7 @@ class OpenAIDirectHandler:
                 "object": "chat.completion.chunk",
                 "created": int(time.time()),
                 "model": request.model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                "choices": [{"index": 0, "delta": {}, "finish_reason": terminal or "stop"}]
             }
             yield f"data: {json.dumps(finish_payload)}\n\n"
             
@@ -399,6 +415,10 @@ class OpenAIDirectHandler:
             error_response = stream_error_response(stream_error)
             yield f"data: {json.dumps(error_response)}\n\n"
             yield "data: [DONE]\n\n"
+        finally:
+            close = getattr(stream_response, "aclose", None) or getattr(stream_response, "close", None)
+            if close:
+                await close()
     
     async def handle_non_streaming_response(
         self,

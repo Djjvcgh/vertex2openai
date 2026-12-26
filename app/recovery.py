@@ -46,6 +46,7 @@ class Capture:
         self.reader = reader
         self.data = bytearray()
         self.tool = None
+        self.text_only = True
         self.clipped = self.detached = self.stopped = False
         self.cancel = self.timer = None
 
@@ -73,6 +74,9 @@ class Capture:
 
     def observe(self, delta):
         # Only visible assistant text and the two known single-content tools.
+        if (delta.get("tool_calls") or delta.get("function_call") or delta.get("images")
+                or delta.get("audio") or not isinstance(delta.get("content") or "", str)):
+            self.text_only = False
         for call in delta.get("tool_calls") or []:
             if call.get("index", 0) != 0:
                 continue
@@ -141,7 +145,8 @@ class Store:
         self.active[item.id] = item
 
     def finish(self, item, status):
-        self.active.pop(item.id, None)
+        if self.active.pop(item.id, None) is None:
+            return  # Already sealed at the SSE terminator.
         item.cancel = None
         if item.timer:
             item.timer.cancel()
@@ -180,16 +185,14 @@ class Store:
     def stop_token(self, token):
         if token in self.pending:
             self.pending[token] = (0, None)  # Stop arrived before the Tavern backend forwarded the request.
-            return True
+            return "stopped"
         for item in self.active.values():
             if token == item.token:
                 item.stop()
-                return True
+                return "stopped"
         for item in self.saved.values():
-            if token == item.token:
-                self.remove(item.id)
-                return True
-        return False
+            if token == item.token and item.expires > time.monotonic():
+                return "completed"
 
 
 store = Store()
@@ -207,24 +210,39 @@ async def prepare(request: Request):
     return JSONResponse(payload, headers=NO_STORE)
 
 
-@router.post("/recover")
-async def recover(request: Request, x_vertex_read: str = Header(..., min_length=64, max_length=64)):
+def lookup(request, ticket, include_text):
     check_local(request)
-    reader = (request.headers.get("origin"), x_vertex_read)
+    reader = (request.headers.get("origin"), ticket)
     for item in store.saved.values():
         if item.reader == reader and item.expires > time.monotonic():
-            return JSONResponse(dict(text=item.data.decode(), status=item.status,
-                                     clipped=item.clipped, model=item.model), headers=NO_STORE)
+            result = dict(status=item.status, clipped=item.clipped,
+                          can_resume=item.text_only and not item.clipped and item.status in ("ok", "length"))
+            if include_text:
+                result.update(text=item.data.decode(), model=item.model)
+            return JSONResponse(result, headers=NO_STORE)
     if any(item.reader == reader and not item.stopped for item in store.active.values()):
         return Response(status_code=202, headers=NO_STORE)
     raise HTTPException(404, "Reply not available")
 
 
+@router.post("/status")
+async def status(request: Request, x_vertex_read: str = Header(..., min_length=64, max_length=64)):
+    return lookup(request, x_vertex_read, False)
+
+
+@router.post("/recover")
+async def recover(request: Request, x_vertex_read: str = Header(..., min_length=64, max_length=64)):
+    return lookup(request, x_vertex_read, True)
+
+
 @router.post("/stop")
 async def stop(request: Request, x_vertex_run: str = Header(..., min_length=64, max_length=64)):
     check_local(request)
-    if not store.stop_token(x_vertex_run):
+    state = store.stop_token(x_vertex_run)
+    if not state:
         raise HTTPException(404, "Unknown generation")
+    if state == "completed":
+        return JSONResponse({"status": state}, headers=NO_STORE)
     return Response(status_code=204, headers=NO_STORE)
 
 

@@ -486,9 +486,12 @@ async def execute_gemini_call(
                     while chunk is not None:
                         gemini_usage(chunk)
                         event = convert_chunk_to_openai(chunk, request_obj.model, response_id_for_stream, text_tool=text_tool)
-                        finished = finished or bool(chunk.candidates and chunk.candidates[0].finish_reason)
+                        reason = chunk.candidates[0].finish_reason if chunk.candidates else None
+                        finished = bool(reason and reason != "FINISH_REASON_UNSPECIFIED")
                         yield event
-                        if text_tool and text_tool.finished:
+                        if finished:
+                            if not chunk.usage_metadata and not (text_tool and text_tool.finished):
+                                gemini_usage(await relay.usage_tail(stream_gen_obj))
                             break
                         chunk = await anext(stream_gen_obj, None)
                     if not finished:
