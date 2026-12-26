@@ -244,7 +244,7 @@ async function plan(c, row, result) {
     // If a previous receive already added the status bar, keep it when
     // extending a partial reply without replaying the variable handlers.
     const slot = m?.swipe_id ?? 0;
-    const partial = m && !variant && !(continuing && m.mes === base);
+    const partial = m && !variant && m.mes.trim() && m.mes !== '...' && !(continuing && m.mes === base);
     const processed = partial && (row.notified || (!continuing &&
         (m.is_ejs_processed?.[slot] || m.variables?.[slot]?.stat_data)));
     msg.mes = processed && m.mes.trimEnd().endsWith('<StatusPlaceHolderImpl/>')
@@ -261,12 +261,12 @@ async function plan(c, row, result) {
     msg.swipes[msg.swipe_id] = msg.mes;
     msg.swipe_info[msg.swipe_id] = { send_date: msg.send_date, gen_started: msg.gen_started,
         gen_finished: msg.gen_finished, extra: structuredClone(msg.extra) };
-    return { msg, processed };
+    return { msg, processed, boundary: processed ? body(m.mes).length : 0 };
 }
 
 // Run the same two awaited hooks as Tavern's streaming finalizer. MVU and
-// Prompt Template own variable updates. Never parse patches a second time or
-// simulate a new generation, swipe, edit, or GENERATION_ENDED.
+// Prompt Template own variable updates on new replies. An already processed
+// partial can only use the targeted repair path below.
 async function applyReply(c, row, result, check) {
     check();
     if (entries().find(r => r.ticket === row.ticket)?.applied) return toastr.info('这条回复已经找回过了。');
@@ -276,7 +276,7 @@ async function applyReply(c, row, result, check) {
         forget(row.ticket);
         return toastr.info('这条回复已经在聊天里。');
     }
-    const { msg, processed } = planned;
+    const { msg, processed, boundary } = planned;
     const index = row.index, old = c.chat[index], swipe = msg.swipe_id;
     // MVU beta throttles incoming messages for three seconds. This also
     // covers an error notification for an empty "..." placeholder.
@@ -284,6 +284,21 @@ async function applyReply(c, row, result, check) {
     if (wait > 0 && !processed) {
         button.textContent = '等待上一条消息处理完成…';
         await new Promise(resolve => setTimeout(resolve, wait));
+        check();
+    }
+    let repaired = false;
+    if (processed && !row.received && /<\/\s*json_?patch\s*>/i.test(msg.mes)) {
+        // Work on the candidate only, before rendering and saving. The active
+        // chat and ticket must still match after asynchronous schema checks.
+        try {
+            const { repairVariables } = await import('./mvu.js');
+            check();
+            repaired = await repairVariables(c.chat, index, msg, boundary, eventSource);
+        } catch (err) {
+            if (err instanceof RecoveryError) throw err;
+            // A missing schema, unsupported command or unavailable MVU must
+            // never prevent recovery of the text or replay other scripts.
+        }
         check();
     }
     const rows = entries(), current = rows.find(r => r.ticket === row.ticket);
@@ -340,8 +355,9 @@ async function applyReply(c, row, result, check) {
     if (!stillHere()) return;
     c.swipe?.refresh?.();
     c.scrollChatToBottom();
-    if (skipEvents) toastr.warning('已补回正文。这次生成已触发过消息处理，为防重复未再次执行，请核对变量。');
-    else if (result.clipped || result.status !== 'ok') toastr.warning('只找回了部分内容，请核对末尾变量是否完整。');
+    if (result.clipped || result.status !== 'ok') toastr.warning('只找回了部分内容，请核对末尾变量是否完整。');
+    else if (repaired) toastr.success('已补回正文，并从上一楼重新计算本条 MVU 变量。');
+    else if (skipEvents) toastr.warning('已补回正文，保留了已有变量。请核对末尾更新是否完整。');
     else toastr.success('已找回回复并补入当前聊天。');
 }
 

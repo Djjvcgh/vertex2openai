@@ -18,7 +18,7 @@ fi
 dest="$root/public/scripts/extensions/third-party/vertex-recovery"
 if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$source_dir" ]; then
     echo '断线恢复扩展已就绪。'
-elif [ -d "$dest" ] && cmp -s "$source_dir/index.js" "$dest/index.js" && cmp -s "$source_dir/restore.js" "$dest/restore.js" && cmp -s "$source_dir/manifest.json" "$dest/manifest.json"; then
+elif [ -d "$dest" ] && cmp -s "$source_dir/index.js" "$dest/index.js" && cmp -s "$source_dir/restore.js" "$dest/restore.js" && cmp -s "$source_dir/mvu.js" "$dest/mvu.js" && cmp -s "$source_dir/manifest.json" "$dest/manifest.json"; then
     echo '断线恢复扩展的文件已存在且版本相同。'
 elif [ -e "$dest" ] || [ -L "$dest" ]; then
     echo "目标已存在，未覆盖 $dest" >&2
