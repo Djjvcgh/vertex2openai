@@ -62,6 +62,29 @@ class RecoveryTests(MonitorFixture):
         await asyncio.sleep(0.025)
         return task, resume, sent, client
 
+    async def test_browser_ticket_scoped_to_origin_and_one_reply(self):
+        origin = {"Origin": "http://127.0.0.1:8000"}
+        keys = (await self.http.post("/v1/replies/prepare", headers=origin)).json()
+        token, ticket = keys["vertex_run"], keys["vertex_read"]
+        self.assertNotEqual(token, ticket)
+        task, resume, _, _ = await self.start_stream(token)
+        path = "/v1/replies/recover"
+        headers = {**origin, "X-Vertex-Read": ticket}
+        self.assertEqual((await self.http.post(path, headers=headers)).status_code, 202)
+        resume.set()
+        await asyncio.wait_for(task, 2)
+        response = await self.http.post(path, headers=headers)
+        self.assertEqual(response.json()["text"], "onetwo")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn(ticket, json.dumps(await self.stats()))
+        for override, status in [({"X-Vertex-Read": token}, 404),
+                                 ({"Origin": "http://127.0.0.1:8001"}, 404),
+                                 ({"Origin": "https://example.org"}, 403)]:
+            self.assertEqual((await self.http.post(path, headers={**headers, **override})).status_code, status)
+        info = (await self.stats())["replies"][0]
+        await self.http.delete("/v1/replies/" + info["id"], headers=self.headers)
+        self.assertEqual((await self.http.post(path, headers=headers)).status_code, 404)
+
     async def test_detach_before_or_after_first_and_failed_send(self):
         for before, failed in [(False, False), (True, False), (False, True)]:
             token = await self.prepare()

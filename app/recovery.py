@@ -38,11 +38,12 @@ def check_local(request):
 
 
 class Capture:
-    def __init__(self, record, token):
+    def __init__(self, record, token, reader=None):
         self.id = secrets.token_hex(12)
         self.model = record.model
         self.time = record.time
         self.token = token
+        self.reader = reader
         self.data = bytearray()
         self.tool = None
         self.clipped = self.detached = self.stopped = False
@@ -114,27 +115,29 @@ class Store:
         self.active = {}
         self.saved = OrderedDict()
 
-    def prepare(self):
+    def prepare(self, origin=None):
         # A one-use capability can only stop its own request, never read a reply.
         token = secrets.token_hex(32)
-        self.pending[token] = time.monotonic() + 60
+        reader = (origin, secrets.token_hex(32)) if origin else None
+        self.pending[token] = (time.monotonic() + 60, reader)
         if len(self.pending) > 32:
             self.pending.popitem(last=False)
-        return token
+        return token, reader
 
     def begin(self, request, record, stream):
         if not enabled(request):
             return
         token = request.headers.get("x-vertex-run") if stream else None
+        reader = None
         if token:
-            expiry = self.pending.pop(token, None)
+            expiry, reader = self.pending.pop(token, (None, None))
             if expiry == 0:
                 raise HTTPException(499, "Generation stopped")
             if not expiry or expiry < time.monotonic():
-                token = None
+                token = reader = None
         if len(self.active) >= LIMIT:
             return
-        record.capture = item = Capture(record, token)
+        record.capture = item = Capture(record, token, reader)
         self.active[item.id] = item
 
     def finish(self, item, status):
@@ -176,7 +179,7 @@ class Store:
 
     def stop_token(self, token):
         if token in self.pending:
-            self.pending[token] = 0  # Stop arrived before the Tavern backend forwarded the request.
+            self.pending[token] = (0, None)  # Stop arrived before the Tavern backend forwarded the request.
             return True
         for item in self.active.values():
             if token == item.token:
@@ -195,7 +198,26 @@ store = Store()
 @router.post("/prepare")
 async def prepare(request: Request):
     check_local(request)
-    return JSONResponse({"vertex_run": store.prepare()}, headers=NO_STORE)
+    token, reader = store.prepare(request.headers.get("origin"))
+    payload = {"vertex_run": token}
+    if reader:
+        # This ticket stays in the originating browser. The Tavern backend
+        # receives only the stop token, which cannot be used to read replies.
+        payload["vertex_read"] = reader[1]
+    return JSONResponse(payload, headers=NO_STORE)
+
+
+@router.post("/recover")
+async def recover(request: Request, x_vertex_read: str = Header(..., min_length=64, max_length=64)):
+    check_local(request)
+    reader = (request.headers.get("origin"), x_vertex_read)
+    for item in store.saved.values():
+        if item.reader == reader and item.expires > time.monotonic():
+            return JSONResponse(dict(text=item.data.decode(), status=item.status,
+                                     clipped=item.clipped, model=item.model), headers=NO_STORE)
+    if any(item.reader == reader and not item.stopped for item in store.active.values()):
+        return Response(status_code=202, headers=NO_STORE)
+    raise HTTPException(404, "Reply not available")
 
 
 @router.post("/stop")
